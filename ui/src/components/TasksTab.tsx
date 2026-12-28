@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowRight,
@@ -12,6 +12,7 @@ import {
   History,
   Link2,
   Loader2,
+  MoreHorizontal,
   Pencil,
   Play,
   Plus,
@@ -179,6 +180,32 @@ function TaskCard({
   const disabled = !task.enabled
   const isGDrive = task.source_type === 'gdrive'
   const lastStatus = task.last_run ? historyStatusLabel(task.last_run.status) : null
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [menuAlignLeft, setMenuAlignLeft] = useState(false)
+  const menuRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!menuOpen) return
+    const onPointerDown = (ev: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(ev.target as Node)) {
+        setMenuOpen(false)
+      }
+    }
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setMenuOpen(false)
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [menuOpen])
+
+  const triggerMenuAction = (fn: () => void) => {
+    setMenuOpen(false)
+    fn()
+  }
 
   return (
     <article className={`ss-task${disabled ? ' is-disabled' : ''}`}>
@@ -204,36 +231,6 @@ function TaskCard({
           ) : null}
         </div>
         <div className="ss-actions ss-task-actions">
-          <button
-            type="button"
-            className="ss-btn ss-btn--primary ss-btn--sm"
-            disabled={busy}
-            onClick={() => onRun(task, {}, 'run')}
-            title="增量扫描并生成 STRM"
-          >
-            {busyAction === 'run' ? <Loader2 size={13} className="ss-spin" /> : <Play size={13} />}
-            扫描
-          </button>
-          <button
-            type="button"
-            className="ss-btn ss-btn--secondary ss-btn--sm"
-            disabled={busy}
-            onClick={() => onRun(task, { dry_run: true }, 'dry')}
-            title="只计算变更，不写入或删除任何文件"
-          >
-            {busyAction === 'dry' ? <Loader2 size={13} className="ss-spin" /> : <FlaskConical size={13} />}
-            演练
-          </button>
-          <button
-            type="button"
-            className="ss-btn ss-btn--secondary ss-btn--sm"
-            disabled={busy}
-            onClick={() => onRun(task, { rewrite_only: true }, 'rewrite')}
-            title="按最新模板重写索引内已有 STRM，不重扫数据源"
-          >
-            {busyAction === 'rewrite' ? <Loader2 size={13} className="ss-spin" /> : <RefreshCw size={13} />}
-            重写 STRM
-          </button>
           {running ? (
             <button
               type="button"
@@ -244,38 +241,101 @@ function TaskCard({
               {busyAction === 'stop' ? <Loader2 size={13} className="ss-spin" /> : <Square size={13} />}
               停止
             </button>
-          ) : null}
-          {isGDrive ? (
+          ) : (
             <button
               type="button"
-              className="ss-btn ss-btn--outline ss-btn--sm"
+              className="ss-btn ss-btn--primary ss-btn--sm"
               disabled={busy}
-              onClick={() => onResetToken(task)}
-              title="清空 Changes 增量游标，下次扫描执行全量同步"
+              onClick={() => onRun(task, {}, 'run')}
+              title="增量扫描并生成 STRM"
             >
-              {busyAction === 'reset' ? <Loader2 size={13} className="ss-spin" /> : <RotateCcw size={13} />}
-              重置游标
+              {busyAction === 'run' ? <Loader2 size={13} className="ss-spin" /> : <Play size={13} />}
+              扫描
             </button>
-          ) : null}
+          )}
           <button
             type="button"
-            className="ss-btn ss-btn--ghost ss-btn--sm"
+            className="ss-btn ss-btn--secondary ss-btn--sm"
             disabled={busy}
             onClick={() => onEdit(task)}
           >
             <Pencil size={13} />
             编辑
           </button>
-          <button
-            type="button"
-            className="ss-btn ss-btn--ghost ss-btn--sm ss-btn--danger-text"
-            disabled={busy || running}
-            onClick={() => onAskDelete(task)}
-            title={running ? '运行中任务需先停止再删除' : '删除任务及其索引数据'}
-          >
-            {busyAction === 'delete' ? <Loader2 size={13} className="ss-spin" /> : <Trash2 size={13} />}
-            删除
-          </button>
+          <div className="ss-menu-wrap" ref={menuRef}>
+            <button
+              type="button"
+              className="ss-btn ss-btn--outline ss-btn--sm"
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
+              aria-label={`任务 ${task.name || '未命名任务'} 更多操作`}
+              disabled={busy}
+              onClick={() => {
+                setMenuOpen((prev) => {
+                  const next = !prev
+                  if (next && menuRef.current) {
+                    const rect = menuRef.current.getBoundingClientRect()
+                    setMenuAlignLeft(rect.right < 192)
+                  }
+                  return next
+                })
+              }}
+            >
+              {busyAction && busyAction !== 'run' && busyAction !== 'stop' ? (
+                <Loader2 size={13} className="ss-spin" />
+              ) : (
+                <MoreHorizontal size={14} />
+              )}
+              更多
+            </button>
+            {menuOpen ? (
+              <div className={`ss-menu${menuAlignLeft ? ' ss-menu--left' : ''}`} role="menu">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="ss-menu-item"
+                  disabled={busy}
+                  onClick={() => triggerMenuAction(() => onRun(task, { dry_run: true }, 'dry'))}
+                >
+                  <FlaskConical size={13} />
+                  <span>演练（不写入磁盘）</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="ss-menu-item"
+                  disabled={busy}
+                  onClick={() => triggerMenuAction(() => onRun(task, { rewrite_only: true }, 'rewrite'))}
+                >
+                  <RefreshCw size={13} />
+                  <span>重写已有 STRM</span>
+                </button>
+                {isGDrive ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="ss-menu-item"
+                    disabled={busy}
+                    onClick={() => triggerMenuAction(() => onResetToken(task))}
+                  >
+                    <RotateCcw size={13} />
+                    <span>重置增量游标</span>
+                  </button>
+                ) : null}
+                <div className="ss-menu-sep" role="separator" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="ss-menu-item ss-menu-item--danger"
+                  disabled={busy || running}
+                  onClick={() => triggerMenuAction(() => onAskDelete(task))}
+                >
+                  <Trash2 size={13} />
+                  <span>{running ? '删除（请先停止任务）' : '删除任务'}</span>
+                </button>
+              </div>
+            ) : null}
+          </div>
         </div>
       </div>
 

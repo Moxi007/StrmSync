@@ -809,3 +809,374 @@ func TestScanFlushDoesNotResurrectDeletedEventEntry(t *testing.T) {
 		t.Fatalf("扫描收尾 batcher.Flush 不得把已被删除事件清理的索引重新写回 SQLite: %+v", rec)
 	}
 }
+
+func TestGDriveScanBackfillsFileIDAfterTransferEventWithoutRewritingStrm(t *testing.T) {
+	ctx := context.Background()
+	src := t.TempDir()
+	dst := filepath.Join(t.TempDir(), "strm")
+	videoPath := filepath.Join(src, "ep01.mkv")
+	if err := os.WriteFile(videoPath, []byte("video-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(videoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	task := baseTask("task-gd-ev", src, dst)
+	task.SourceType = config.SourceTypeGDrive
+	task.OverwriteExisting = false
+	cfg := config.Default()
+	cfg.Tasks = []config.TaskConfig{task}
+	cfg.Normalize()
+
+	prov := &fakeProvider{
+		name:    config.SourceTypeGDrive,
+		summary: source.ScanSummary{FullScan: false, ScanMode: "incremental", DriveID: "d1", FolderID: "f1", NextChangeToken: "tok-2"},
+		entries: []source.Entry{{
+			Kind: source.KindUpsert, SrcPath: videoPath, RelPath: "ep01.mkv",
+			Size: fi.Size(), ModTime: fi.ModTime().Unix(), FileID: "gd-file-999",
+		}},
+	}
+	mgr, st := newTestManager(t, cfg, prov)
+
+	// 1. 先由 transfer.complete 秒级生成 .strm（索引中 file_id 为空）
+	written, err := mgr.HandleSingleLocalFile(ctx, &task, videoPath)
+	if err != nil || !written {
+		t.Fatalf("HandleSingleLocalFile 失败: written=%v err=%v", written, err)
+	}
+	strmPath := filepath.Join(dst, "ep01.strm")
+	oldTime := time.Unix(1700000200, 0)
+	if err := os.Chtimes(strmPath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	recBefore, _ := st.GetFile(ctx, task.ID, videoPath)
+	if recBefore == nil || recBefore.FileID != "" {
+		t.Fatalf("事件创建后 file_id 应为空: %+v", recBefore)
+	}
+
+	// 2. 随后 GDrive 增量扫描扫到同一文件（带 FileID）：必须保留 .strm mtime 不重写，但回填 FileID
+	hist, err := mgr.RunTaskSync(ctx, task.ID, RunOptions{Trigger: "cron"})
+	if err != nil {
+		t.Fatalf("GDrive 增量扫描失败: %v", err)
+	}
+	if hist.Skipped != 1 || hist.Processed != 0 {
+		t.Fatalf("已有相同文件应跳过写盘: %+v", hist)
+	}
+	stAfter, err := os.Stat(strmPath)
+	if err != nil || stAfter.ModTime().Unix() != oldTime.Unix() {
+		t.Fatalf("回填 file_id 不得重写 .strm 改变 mtime: got=%v want=%d", stAfter.ModTime().Unix(), oldTime.Unix())
+	}
+	recAfter, err := st.GetFileByID(ctx, task.ID, "gd-file-999")
+	if err != nil || recAfter == nil || recAfter.SrcPath != videoPath {
+		t.Fatalf("GDrive FileID 应被无损回填以支持后续云端删除联动: rec=%+v err=%v", recAfter, err)
+	}
+}
+
+func TestCleanupOrphanDirectoryMetadata(t *testing.T) {
+	ctx := context.Background()
+	writeFile := func(t *testing.T, p, body string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("整部电影删除清理公共元数据与空目录且不影响兄弟目录", func(t *testing.T) {
+		st, err := store.Open(ctx, filepath.Join(t.TempDir(), "movie.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		dst := filepath.Join(t.TempDir(), "strm")
+		movieDir := filepath.Join(dst, "Movies", "Inception (2010)")
+		siblingDir := filepath.Join(dst, "Movies", "Avatar (2009)")
+		strm := filepath.Join(movieDir, "Inception (2010).strm")
+
+		writeFile(t, strm, "/Media/Inception (2010).mkv")
+		for _, f := range []string{"Inception (2010).nfo", "Inception (2010).zh-cn.ass", "poster.jpg", "fanart.jpg", "clearlogo.png", "movie.nfo"} {
+			writeFile(t, filepath.Join(movieDir, f), "meta")
+		}
+		writeFile(t, filepath.Join(siblingDir, "Avatar (2009).strm"), "/Media/Avatar (2009).mkv")
+		writeFile(t, filepath.Join(siblingDir, "poster.jpg"), "meta")
+
+		task := baseTask("t-movie", "/src", dst)
+		task.MetadataExtensions = config.DefaultMetadataExtensions
+		task.GC = config.GCConfig{
+			DeleteInvalidStrm:     true,
+			DeleteInvalidMetadata: true,
+			CleanEmptyDirs:        true,
+			MissThreshold:         1,
+			MaxDeleteRatio:        0.5,
+		}
+		if err := st.BatchUpsertFiles(ctx, []store.FileRecord{{
+			TaskID: task.ID, SrcPath: "/src/Movies/Inception (2010)/Inception (2010).mkv", StrmPath: strm, LastSeen: 1,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := RunSafeGC(ctx, st, &task, 100, false, pluginsdk.NewLogger(io.Discard), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.DeletedStrm != 1 || res.DeletedMetadata != 6 || res.DeletedDirs != 1 {
+			t.Fatalf("整部电影 GC 统计不符: %+v", res)
+		}
+		if _, err := os.Stat(movieDir); !os.IsNotExist(err) {
+			t.Fatalf("电影目录应连同公共元数据彻底删空: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(siblingDir, "poster.jpg")); err != nil {
+			t.Fatalf("兄弟电影目录不应受影响: %v", err)
+		}
+	})
+
+	t.Run("多季剧集逐季删除先保留剧级元数据全部删完后彻底清干净", func(t *testing.T) {
+		st, err := store.Open(ctx, filepath.Join(t.TempDir(), "tv.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		dst := filepath.Join(t.TempDir(), "strm")
+		showDir := filepath.Join(dst, "TV", "ShowA (2024)")
+		s1Dir := filepath.Join(showDir, "Season 1")
+		s2Dir := filepath.Join(showDir, "Season 2")
+		otherShow := filepath.Join(dst, "TV", "ShowB (2024)")
+
+		s1Strm := filepath.Join(s1Dir, "S01E01.strm")
+		s2Strm := filepath.Join(s2Dir, "S02E01.strm")
+		writeFile(t, s1Strm, "/Media/S01E01.mkv")
+		writeFile(t, filepath.Join(s1Dir, "S01E01.nfo"), "nfo")
+		writeFile(t, filepath.Join(s1Dir, "folder.jpg"), "img")
+		writeFile(t, s2Strm, "/Media/S02E01.mkv")
+		writeFile(t, filepath.Join(s2Dir, "season02-poster.jpg"), "img")
+		for _, f := range []string{"tvshow.nfo", "poster.jpg", "fanart.jpg", "season01-poster.jpg"} {
+			writeFile(t, filepath.Join(showDir, f), "show-meta")
+		}
+		writeFile(t, filepath.Join(otherShow, "S01E01.strm"), "/Media/Other.mkv")
+
+		task := baseTask("t-tv", "/src", dst)
+		task.GC = config.GCConfig{
+			DeleteInvalidStrm:     true,
+			DeleteInvalidMetadata: true,
+			CleanEmptyDirs:        true,
+		}
+		if err := st.BatchUpsertFiles(ctx, []store.FileRecord{
+			{TaskID: task.ID, SrcPath: "/src/TV/ShowA (2024)/Season 1/S01E01.mkv", StrmPath: s1Strm, LastSeen: 10},
+			{TaskID: task.ID, SrcPath: "/src/TV/ShowA (2024)/Season 2/S02E01.mkv", StrmPath: s2Strm, LastSeen: 10},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 仅删第 1 季：Season 1 目录连同 folder.jpg 被清空，但 ShowA 的 tvshow.nfo / poster.jpg 必须保留
+		deleted, err := DeleteSingleEntry(ctx, st, &task, "/src/TV/ShowA (2024)/Season 1/S01E01.mkv", false, pluginsdk.NewLogger(io.Discard), nil)
+		if err != nil || !deleted {
+			t.Fatalf("删除第 1 季失败: deleted=%v err=%v", deleted, err)
+		}
+		if _, err := os.Stat(s1Dir); !os.IsNotExist(err) {
+			t.Fatalf("Season 1 目录应已删空: %v", err)
+		}
+		for _, keep := range []string{"tvshow.nfo", "poster.jpg", "fanart.jpg"} {
+			if _, err := os.Stat(filepath.Join(showDir, keep)); err != nil {
+				t.Fatalf("仍有 Season 2 时不得删除剧级元数据 %s: %v", keep, err)
+			}
+		}
+
+		// 再删最后一季 Season 2：连同剧级公共元数据与 ShowA 目录一起清理干净，TV/ 与 ShowB 完好
+		deleted, err = DeleteSingleEntry(ctx, st, &task, "/src/TV/ShowA (2024)/Season 2/S02E01.mkv", false, pluginsdk.NewLogger(io.Discard), nil)
+		if err != nil || !deleted {
+			t.Fatalf("删除第 2 季失败: deleted=%v err=%v", deleted, err)
+		}
+		if _, err := os.Stat(showDir); !os.IsNotExist(err) {
+			t.Fatalf("整部剧删完后 ShowA 目录及公共元数据应彻底清除: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(otherShow, "S01E01.strm")); err != nil {
+			t.Fatalf("兄弟剧集 ShowB 不应受影响: %v", err)
+		}
+	})
+
+	t.Run("存在其他STRM或非元数据文件或符号链接时严格阻断不误删", func(t *testing.T) {
+		st, err := store.Open(ctx, filepath.Join(t.TempDir(), "guard.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		dst := filepath.Join(t.TempDir(), "strm")
+		task := baseTask("t-guard", "/src", dst)
+		task.GC = config.GCConfig{
+			DeleteInvalidStrm:     true,
+			DeleteInvalidMetadata: true,
+			CleanEmptyDirs:        true,
+		}
+
+		// 1) 同目录还有另一条 .strm（含 MP 原生 STRM）
+		dirA := filepath.Join(dst, "CaseA")
+		strmA := filepath.Join(dirA, "ep1.strm")
+		writeFile(t, strmA, "/Media/ep1.mkv")
+		writeFile(t, filepath.Join(dirA, "ep2.strm"), "http://127.0.0.1:3001/api/v1/storage/redirect/u115?file_id=1")
+		writeFile(t, filepath.Join(dirA, "poster.jpg"), "meta")
+
+		// 2) 同目录有非元数据文件 notes.txt
+		dirB := filepath.Join(dst, "CaseB")
+		strmB := filepath.Join(dirB, "m.strm")
+		writeFile(t, strmB, "/Media/m.mkv")
+		writeFile(t, filepath.Join(dirB, "notes.txt"), "keep")
+		writeFile(t, filepath.Join(dirB, "poster.jpg"), "meta")
+
+		// 3) 同目录有符号链接 link.jpg
+		dirC := filepath.Join(dst, "CaseC")
+		strmC := filepath.Join(dirC, "c.strm")
+		outsideTarget := filepath.Join(t.TempDir(), "outside.jpg")
+		writeFile(t, outsideTarget, "outside")
+		writeFile(t, strmC, "/Media/c.mkv")
+		writeFile(t, filepath.Join(dirC, "poster.jpg"), "meta")
+		if err := os.Symlink(outsideTarget, filepath.Join(dirC, "link.jpg")); err != nil {
+			t.Fatal(err)
+		}
+
+		// 4) DeleteInvalidMetadata=false 时不得删除目录级元数据
+		dirD := filepath.Join(dst, "CaseD")
+		strmD := filepath.Join(dirD, "d.strm")
+		writeFile(t, strmD, "/Media/d.mkv")
+		writeFile(t, filepath.Join(dirD, "poster.jpg"), "meta")
+
+		if err := st.BatchUpsertFiles(ctx, []store.FileRecord{
+			{TaskID: task.ID, SrcPath: "/src/CaseA/ep1.mkv", StrmPath: strmA, LastSeen: 1},
+			{TaskID: task.ID, SrcPath: "/src/CaseB/m.mkv", StrmPath: strmB, LastSeen: 1},
+			{TaskID: task.ID, SrcPath: "/src/CaseC/c.mkv", StrmPath: strmC, LastSeen: 1},
+			{TaskID: task.ID, SrcPath: "/src/CaseD/d.mkv", StrmPath: strmD, LastSeen: 1},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, srcP := range []string{"/src/CaseA/ep1.mkv", "/src/CaseB/m.mkv", "/src/CaseC/c.mkv"} {
+			if _, err := DeleteSingleEntry(ctx, st, &task, srcP, false, pluginsdk.NewLogger(io.Discard), nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, keep := range []string{
+			filepath.Join(dirA, "poster.jpg"),
+			filepath.Join(dirB, "poster.jpg"),
+			filepath.Join(dirC, "poster.jpg"),
+			filepath.Join(dirC, "link.jpg"),
+			outsideTarget,
+		} {
+			if _, err := os.Lstat(keep); err != nil {
+				t.Fatalf("存在阻断项时不得删除 %s: %v", keep, err)
+			}
+		}
+
+		taskNoMeta := task
+		taskNoMeta.GC.DeleteInvalidMetadata = false
+		if _, err := DeleteSingleEntry(ctx, st, &taskNoMeta, "/src/CaseD/d.mkv", false, pluginsdk.NewLogger(io.Discard), nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(dirD, "poster.jpg")); err != nil {
+			t.Fatalf("关闭 DeleteInvalidMetadata 时不得删除 poster.jpg: %v", err)
+		}
+	})
+
+	t.Run("CleanEmptyDirs关闭时仍清理多层孤儿元数据但保留空目录外壳", func(t *testing.T) {
+		st, err := store.Open(ctx, filepath.Join(t.TempDir(), "keepdir.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		dst := filepath.Join(t.TempDir(), "strm")
+		showDir := filepath.Join(dst, "TV", "MiniShow")
+		s1Dir := filepath.Join(showDir, "Season 1")
+		strm := filepath.Join(s1Dir, "E01.strm")
+
+		writeFile(t, strm, "/Media/E01.mkv")
+		writeFile(t, filepath.Join(s1Dir, "folder.jpg"), "s1")
+		writeFile(t, filepath.Join(showDir, "tvshow.nfo"), "show")
+		writeFile(t, filepath.Join(showDir, "poster.jpg"), "show")
+
+		task := baseTask("t-keepdir", "/src", dst)
+		task.GC = config.GCConfig{
+			DeleteInvalidStrm:     true,
+			DeleteInvalidMetadata: true,
+			CleanEmptyDirs:        false,
+		}
+		if err := st.BatchUpsertFiles(ctx, []store.FileRecord{
+			{TaskID: task.ID, SrcPath: "/src/TV/MiniShow/Season 1/E01.mkv", StrmPath: strm, LastSeen: 1},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := DeleteSingleEntry(ctx, st, &task, "/src/TV/MiniShow/Season 1/E01.mkv", false, pluginsdk.NewLogger(io.Discard), nil); err != nil {
+			t.Fatal(err)
+		}
+		for _, gone := range []string{
+			filepath.Join(s1Dir, "folder.jpg"),
+			filepath.Join(showDir, "tvshow.nfo"),
+			filepath.Join(showDir, "poster.jpg"),
+		} {
+			if _, err := os.Stat(gone); !os.IsNotExist(err) {
+				t.Fatalf("孤儿元数据 %s 应被清理", gone)
+			}
+		}
+		for _, dirKept := range []string{s1Dir, showDir} {
+			if stDir, err := os.Stat(dirKept); err != nil || !stDir.IsDir() {
+				t.Fatalf("CleanEmptyDirs=false 时应保留空目录外壳 %s: %v", dirKept, err)
+			}
+		}
+	})
+}
+
+func TestNoopCronIncrementalSkipsHistoryAndManualStillRecords(t *testing.T) {
+	ctx := context.Background()
+	dst := filepath.Join(t.TempDir(), "strm")
+	task := baseTask("task-noop", "/src", dst)
+	task.SourceType = config.SourceTypeGDrive
+	cfg := config.Default()
+	cfg.Notify.Mode = config.NotifyModeAll
+	cfg.Tasks = []config.TaskConfig{task}
+	cfg.Normalize()
+
+	prov := &fakeProvider{
+		name:    config.SourceTypeGDrive,
+		summary: source.ScanSummary{FullScan: false, ScanMode: "incremental", DriveID: "d1", FolderID: "f1", NextChangeToken: "tok-next"},
+	}
+	mgr, st := newTestManager(t, cfg, prov)
+	notifyCount := 0
+	mgr.SetNotifyFunc(func(_ context.Context, _, _ string, _ bool) { notifyCount++ })
+
+	// 1. cron 触发的无变更增量扫描：不写 scan_history、不刷屏通知，但仍正常推进 ChangeToken 与上次增量时间
+	if _, err := mgr.RunTaskSync(ctx, task.ID, RunOptions{Trigger: "cron"}); err != nil {
+		t.Fatalf("定时无变更增量执行失败: %v", err)
+	}
+	if _, total, err := st.ListHistory(ctx, task.ID, 1, 10); err != nil || total != 0 {
+		t.Fatalf("定时无变更增量不应写入 scan_history: total=%d err=%v", total, err)
+	}
+	if notifyCount != 0 {
+		t.Fatalf("定时无变更增量不应发送通知: notifyCount=%d", notifyCount)
+	}
+	gdSt, err := st.GetGDriveState(ctx, task.ID)
+	if err != nil || gdSt == nil || gdSt.ChangeToken != "tok-next" || gdSt.LastIncrScan == 0 {
+		t.Fatalf("定时无变更增量仍应正常更新 gdrive_state: %+v err=%v", gdSt, err)
+	}
+
+	// 2. 手动触发的无变更增量扫描：必须照常写入历史并触发通知
+	if _, err := mgr.RunTaskSync(ctx, task.ID, RunOptions{Trigger: "manual"}); err != nil {
+		t.Fatalf("手动增量执行失败: %v", err)
+	}
+	if _, total, err := st.ListHistory(ctx, task.ID, 1, 10); err != nil || total != 1 {
+		t.Fatalf("手动触发应正常记录历史: total=%d err=%v", total, err)
+	}
+	if notifyCount != 1 {
+		t.Fatalf("手动触发应正常发送通知: notifyCount=%d", notifyCount)
+	}
+
+	// 3. cron 触发但有实际变更（如新建 STRM）的增量扫描：必须照常写入历史
+	prov.entries = []source.Entry{{
+		Kind: source.KindUpsert, SrcPath: "/src/new.mkv", RelPath: "new.mkv", Size: 100, ModTime: 10, FileID: "f-new",
+	}}
+	if _, err := mgr.RunTaskSync(ctx, task.ID, RunOptions{Trigger: "cron"}); err != nil {
+		t.Fatalf("有变更的定时增量执行失败: %v", err)
+	}
+	if _, total, err := st.ListHistory(ctx, task.ID, 1, 10); err != nil || total != 2 {
+		t.Fatalf("有变更的定时增量应记录历史: total=%d err=%v", total, err)
+	}
+}

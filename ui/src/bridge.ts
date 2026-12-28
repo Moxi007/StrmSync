@@ -20,6 +20,7 @@ export interface PluginBridge {
   openLogModal(opts?: { scope?: string }): void
   getTheme(): ThemeMode
   onThemeChange(cb: (theme: ThemeMode) => void): () => void
+  reportHeight?(height: number): void
 }
 
 export interface HostMountContext {
@@ -62,6 +63,7 @@ interface MPPluginBridgeClient {
   openLogModal?: (opts?: { scope?: string; traceId?: string; search?: string }) => unknown
   getTheme?: () => Promise<ThemeMode>
   onThemeChange?: (listener: (theme: ThemeMode) => void) => () => void
+  reportHeight?: (height?: number) => void
 }
 
 declare global {
@@ -192,6 +194,12 @@ export function createIframeBridge(pluginId = 'StrmSync'): PluginBridge {
         return client.onThemeChange(cb)
       }
       return () => {}
+    },
+    reportHeight(height) {
+      const client = getClient()
+      if (client?.reportHeight && Number.isFinite(height) && height > 0) {
+        client.reportHeight(Math.ceil(height))
+      }
     },
   }
 }

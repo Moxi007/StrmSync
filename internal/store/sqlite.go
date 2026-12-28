@@ -534,6 +534,25 @@ DELETE FROM scan_history WHERE id NOT IN (
 	return id, nil
 }
 
+// ClearHistory 清空全部扫描历史，或在提供 taskID 时仅清空指定任务的执行历史，返回删除条数。
+func (s *Store) ClearHistory(ctx context.Context, taskID string) (int64, error) {
+	tid := strings.TrimSpace(taskID)
+	var (
+		res sql.Result
+		err error
+	)
+	if tid != "" {
+		res, err = s.db.ExecContext(ctx, `DELETE FROM scan_history WHERE task_id = ?`, tid)
+	} else {
+		res, err = s.db.ExecContext(ctx, `DELETE FROM scan_history`)
+	}
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 // ListHistory 分页查询扫描历史（按时间倒序）。
 func (s *Store) ListHistory(ctx context.Context, taskID string, page, pageSize int) ([]ScanHistory, int64, error) {
 	if page < 1 {

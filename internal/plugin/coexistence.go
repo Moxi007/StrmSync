@@ -139,7 +139,7 @@ func (p *Plugin) processTransferRecord(ctx context.Context, cfg config.Config, t
 	allOK := true
 	for i := range cfg.Tasks {
 		t := &cfg.Tasks[i]
-		if !t.Enabled || t.SourceType != config.SourceTypeLocal {
+		if !t.Enabled {
 			continue
 		}
 		if !config.PathSameOrUnder(cleanDest, t.Src) {
@@ -294,7 +294,7 @@ func (p *Plugin) setTransferCursor(ctx context.Context, transferID int64, markIn
 	}
 }
 
-// handleMediaScraped 响应 MP 刮削完成事件，对命中的本地挂载任务同步新增伴生元数据。
+// handleMediaScraped 响应 MP 刮削完成事件，对路径命中的已启用任务（含本地挂载可达的 GDrive 任务）同步新增伴生元数据。
 func (p *Plugin) handleMediaScraped(ctx context.Context, payload map[string]any) error {
 	p.eventMu.RLock()
 	defer p.eventMu.RUnlock()
@@ -321,7 +321,7 @@ func (p *Plugin) handleMediaScraped(ctx context.Context, payload map[string]any)
 	}
 	for i := range cfg.Tasks {
 		t := &cfg.Tasks[i]
-		if !t.Enabled || t.SourceType != config.SourceTypeLocal || !t.SyncMetadata {
+		if !t.Enabled || !t.SyncMetadata {
 			continue
 		}
 		if !config.PathSameOrUnder(cleanTarget, t.Src) {
@@ -338,7 +338,7 @@ func (p *Plugin) handleMediaScraped(ctx context.Context, payload map[string]any)
 	return nil
 }
 
-// handleFileDeleted 响应 MP 整理记录/文件删除事件，同步清理对应本地挂载盘任务的 .strm。
+// handleFileDeleted 响应 MP 整理记录/文件删除事件，同步清理路径命中任务（含 GDrive 挂载任务）的 .strm。
 func (p *Plugin) handleFileDeleted(ctx context.Context, payload map[string]any) error {
 	p.eventMu.RLock()
 	defer p.eventMu.RUnlock()
@@ -372,7 +372,7 @@ func (p *Plugin) handleFileDeleted(ctx context.Context, payload map[string]any) 
 		seen[cp] = true
 		for i := range cfg.Tasks {
 			t := &cfg.Tasks[i]
-			if !t.Enabled || t.SourceType != config.SourceTypeLocal {
+			if !t.Enabled {
 				continue
 			}
 			if !config.PathSameOrUnder(cp, t.Src) {

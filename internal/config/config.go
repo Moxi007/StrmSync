@@ -27,6 +27,9 @@ const (
 	GDriveScanModeIncremental = "incremental"
 	GDriveScanModeFull        = "full"
 
+	GDriveAuthTypeOAuth          = "oauth"
+	GDriveAuthTypeServiceAccount = "service_account"
+
 	NotifyModeOff       = "off"
 	NotifyModeErrorOnly = "error_only"
 	NotifyModeAll       = "all"
@@ -91,17 +94,21 @@ type PathMapping struct {
 	To   string `json:"to"`
 }
 
-// GDriveConfig 保存 Google Drive 全局配置（不含明文 client_secret）。
+// GDriveConfig 保存 Google Drive 全局配置（不含明文 client_secret 或服务账号私钥）。
 type GDriveConfig struct {
-	Enabled           bool                `json:"enabled"`
-	ClientID          string              `json:"client_id,omitempty"`
-	HasClientSecret   bool                `json:"has_client_secret,omitempty"`
-	ClientSecretInput string              `json:"client_secret,omitempty"` // 仅写入入参，保存前剥离落盘至 0600 凭据文件
-	ProxyURL          string              `json:"proxy_url,omitempty"`
-	ParallelWorkers   int                 `json:"parallel_workers"`
-	RequestTimeoutSec int                 `json:"request_timeout_sec"`
-	MaxRetries        int                 `json:"max_retries"`
-	RootMappings      []GDriveRootMapping `json:"root_mappings"`
+	Enabled             bool                `json:"enabled"`
+	AuthType            string              `json:"auth_type,omitempty"` // oauth | service_account
+	ClientID            string              `json:"client_id,omitempty"`
+	HasClientSecret     bool                `json:"has_client_secret,omitempty"`
+	ClientSecretInput   string              `json:"client_secret,omitempty"` // 仅写入入参，保存前剥离落盘至 0600 凭据文件
+	HasServiceAccount   bool                `json:"has_service_account,omitempty"`
+	ServiceAccountEmail string              `json:"service_account_email,omitempty"`
+	RedirectURL         string              `json:"redirect_url,omitempty"` // 可选：默认 http://localhost（桌面应用免填）；Web 客户端可填登记回调 URI
+	ProxyURL            string              `json:"proxy_url,omitempty"`
+	ParallelWorkers     int                 `json:"parallel_workers"`
+	RequestTimeoutSec   int                 `json:"request_timeout_sec"`
+	MaxRetries          int                 `json:"max_retries"`
+	RootMappings        []GDriveRootMapping `json:"root_mappings"`
 }
 
 // GDriveRootMapping 定义虚拟本地路径前缀与 Google Drive 共享硬盘/个人盘文件夹的对应关系。
@@ -239,7 +246,15 @@ func (c *Config) Normalize() {
 		c.Notify.Mode = NotifyModeErrorOnly
 	}
 
+	switch strings.ToLower(strings.TrimSpace(c.GDrive.AuthType)) {
+	case GDriveAuthTypeServiceAccount:
+		c.GDrive.AuthType = GDriveAuthTypeServiceAccount
+	default:
+		c.GDrive.AuthType = GDriveAuthTypeOAuth
+	}
 	c.GDrive.ClientID = strings.TrimSpace(c.GDrive.ClientID)
+	c.GDrive.ServiceAccountEmail = strings.TrimSpace(c.GDrive.ServiceAccountEmail)
+	c.GDrive.RedirectURL = strings.TrimSpace(c.GDrive.RedirectURL)
 	c.GDrive.ProxyURL = strings.TrimSpace(c.GDrive.ProxyURL)
 	if c.GDrive.ParallelWorkers <= 0 {
 		c.GDrive.ParallelWorkers = DefaultGDriveWorkers
@@ -317,6 +332,13 @@ func (c *Config) Normalize() {
 // Validate 校验配置完整性、路径安全性、Cron 语法与任务唯一性。
 func (c *Config) Validate() error {
 	c.Normalize()
+
+	if c.GDrive.RedirectURL != "" && c.GDrive.RedirectURL != "urn:ietf:wg:oauth:2.0:oob" {
+		low := strings.ToLower(c.GDrive.RedirectURL)
+		if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") {
+			return fmt.Errorf("GDrive 回调地址仅支持 http://、https:// 或 urn:ietf:wg:oauth:2.0:oob")
+		}
+	}
 
 	if c.GDrive.ProxyURL != "" {
 		low := strings.ToLower(c.GDrive.ProxyURL)
@@ -611,6 +633,49 @@ func (s *SecretStore) gdriveSecretPath() string {
 
 func (s *SecretStore) GDriveTokenPath() string {
 	return filepath.Join(s.dir, "gdrive_token.json")
+}
+
+func (s *SecretStore) GDriveServiceAccountPath() string {
+	return filepath.Join(s.dir, "gdrive_sa.json")
+}
+
+func (s *SecretStore) LoadGDriveServiceAccount() ([]byte, error) {
+	if s == nil || s.dir == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(s.GDriveServiceAccountPath())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return raw, nil
+}
+
+func (s *SecretStore) SaveGDriveServiceAccount(raw []byte) error {
+	if s == nil || s.dir == "" {
+		return errors.New("未配置插件数据目录")
+	}
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		return err
+	}
+	tmp := s.GDriveServiceAccountPath() + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.GDriveServiceAccountPath())
+}
+
+func (s *SecretStore) DeleteGDriveServiceAccount() error {
+	if s == nil || s.dir == "" {
+		return nil
+	}
+	err := os.Remove(s.GDriveServiceAccountPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 func (s *SecretStore) LoadGDriveClientSecret() (string, error) {

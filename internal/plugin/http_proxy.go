@@ -28,7 +28,9 @@ func (p *Plugin) ServeProxyHTTP(w http.ResponseWriter, r *http.Request) {
 	mux.HandleFunc("POST /paths/check", p.handleCheckPath)
 	mux.HandleFunc("GET /host/directories", p.handleHostDirectories)
 	mux.HandleFunc("GET /history", p.handleHistory)
+	mux.HandleFunc("DELETE /history", p.handleClearHistory)
 	mux.HandleFunc("GET /gdrive/status", p.handleGDriveStatus)
+	mux.HandleFunc("POST /gdrive/credentials/import", p.handleGDriveImportCredentials)
 	mux.HandleFunc("GET /gdrive/auth/url", p.handleGDriveAuthURL)
 	mux.HandleFunc("POST /gdrive/auth/code", p.handleGDriveAuthCode)
 	mux.HandleFunc("POST /gdrive/auth/revoke", p.handleGDriveRevoke)
@@ -362,6 +364,25 @@ func (p *Plugin) handleHistory(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (p *Plugin) handleClearHistory(w http.ResponseWriter, r *http.Request) {
+	st := p.getStore()
+	if st == nil {
+		writeOK(w, map[string]any{"deleted": 0}, "暂无可清空的执行历史")
+		return
+	}
+	taskID := strings.TrimSpace(r.URL.Query().Get("task_id"))
+	deleted, err := st.ClearHistory(r.Context(), taskID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "清空执行历史失败: "+err.Error())
+		return
+	}
+	msg := "已清空 " + strconv.FormatInt(deleted, 10) + " 条执行历史"
+	if deleted == 0 {
+		msg = "暂无可清空的执行历史"
+	}
+	writeOK(w, map[string]any{"deleted": deleted}, msg)
+}
+
 func (p *Plugin) handleGDriveStatus(w http.ResponseWriter, _ *http.Request) {
 	gd := p.getGDriveProvider()
 	if gd == nil {
@@ -405,17 +426,65 @@ func (p *Plugin) handleGDriveAuthCode(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, gd.AuthStatus(), "Google Drive OAuth 授权成功")
 }
 
-func (p *Plugin) handleGDriveRevoke(w http.ResponseWriter, _ *http.Request) {
-	gd := p.getGDriveProvider()
-	if gd == nil {
-		writeErr(w, http.StatusServiceUnavailable, "GDrive 模块未就绪")
+func (p *Plugin) handleGDriveImportCredentials(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		JSON string `json:"json"`
+	}
+	if err := decodeBody(r, &req); err != nil || strings.TrimSpace(req.JSON) == "" {
+		writeErr(w, http.StatusBadRequest, "请上传或粘贴 Google Cloud 下载的凭据 JSON 内容")
 		return
 	}
-	if err := gd.RevokeAuth(); err != nil {
+	if len(req.JSON) > 128*1024 {
+		writeErr(w, http.StatusBadRequest, "凭据 JSON 体积过大（上限 128 KB）")
+		return
+	}
+	parsed, err := p.importGoogleCredentialsJSON(r.Context(), []byte(req.JSON))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	saved := p.getConfig()
+	saved.GDrive.ClientSecretInput = ""
+	var gdStatus any
+	var authURL string
+	if gd := p.getGDriveProvider(); gd != nil {
+		gdStatus = gd.AuthStatus()
+		if parsed.AuthType == config.GDriveAuthTypeOAuth {
+			if u, uErr := gd.AuthURL(); uErr == nil {
+				authURL = u
+			}
+		}
+	}
+	msg := "已导入 OAuth 凭据并自动生成授权链接，点「打开授权页」登录后复制回调 URL 粘贴提交即可"
+	if parsed.AuthType == config.GDriveAuthTypeServiceAccount {
+		msg = "已导入 Service Account 服务账号（免登录、永不过期），将该邮箱加为共享硬盘查看者即可使用"
+	}
+	resp := map[string]any{
+		"auth_type": parsed.AuthType,
+		"config":    saved,
+		"status":    gdStatus,
+	}
+	if authURL != "" {
+		resp["auth_url"] = authURL
+	}
+	writeOK(w, resp, msg)
+}
+
+func (p *Plugin) handleGDriveRevoke(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ClearServiceAccount bool `json:"clear_service_account"`
+	}
+	_ = decodeBody(r, &req)
+	if err := p.revokeGDriveCredentials(r.Context(), req.ClearServiceAccount); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeOK(w, gd.AuthStatus(), "已清除本地 GDrive 授权令牌")
+	gd := p.getGDriveProvider()
+	var st any
+	if gd != nil {
+		st = gd.AuthStatus()
+	}
+	writeOK(w, st, "已清除本地 Google Drive 授权凭据")
 }
 
 func (p *Plugin) handleGDriveDrives(w http.ResponseWriter, r *http.Request) {

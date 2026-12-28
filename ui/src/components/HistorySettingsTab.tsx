@@ -26,13 +26,16 @@ import {
   triggerLabel,
   truncate,
 } from '../utils'
-import { Field, SectionHead, SettingRow, Switch } from './ui'
+import { ConfirmDialog, Field, SectionHead, SettingRow, Switch } from './ui'
 
 interface HistorySettingsTabProps {
   bridge: PluginBridge
   config: Config
   overview: Overview
+  portalTarget?: HTMLElement | null
+  initialSection?: 'history' | 'settings'
   onSaveConfig: (next: Config) => Promise<Config>
+  onRefreshOverview?: () => Promise<void>
 }
 
 interface MediaRefreshForm {
@@ -63,9 +66,19 @@ export default function HistorySettingsTab({
   bridge,
   config,
   overview,
+  portalTarget,
+  initialSection = 'history',
   onSaveConfig,
+  onRefreshOverview,
 }: HistorySettingsTabProps) {
+  const [section, setSection] = useState<'history' | 'settings'>(initialSection)
   const [enabled, setEnabled] = useState(Boolean(config.enabled))
+  const [confirmClear, setConfirmClear] = useState(false)
+  const [clearing, setClearing] = useState(false)
+
+  useEffect(() => {
+    setSection(initialSection)
+  }, [initialSection])
   const [workers, setWorkers] = useState(String(config.workers ?? 8))
   const [rateLimit, setRateLimit] = useState(String(config.rate_limit ?? 0))
   const [eventSync, setEventSync] = useState<EventSyncConfig>(() => ({ ...config.event_sync }))
@@ -200,9 +213,53 @@ export default function HistorySettingsTab({
 
   const items = history.items || []
   const totalPages = Math.max(1, Math.ceil((history.total || 0) / (history.page_size || pageSize)))
+  const selectedTaskName = filterTask
+    ? taskOptions.find((opt) => opt.id === filterTask)?.name || filterTask
+    : ''
+
+  const handleClearHistory = async () => {
+    setClearing(true)
+    try {
+      const qs = filterTask ? `?task_id=${encodeURIComponent(filterTask)}` : ''
+      const res = await bridge.request<{ deleted?: number }>(`/history${qs}`, { method: 'DELETE' })
+      setConfirmClear(false)
+      setPage(1)
+      bridge.toast('success', res.message || '执行历史已清空')
+      await loadHistory(filterTask, 1)
+      void onRefreshOverview?.().catch(() => {})
+    } catch (err) {
+      bridge.toast('error', errText(err))
+    } finally {
+      setClearing(false)
+    }
+  }
 
   return (
     <div className="ss-stack">
+      <div className="ss-subbar">
+        <div className="ss-seg ss-seg--sub" role="tablist" aria-label="历史与设置子视图">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={section === 'history'}
+            className={`ss-seg-item${section === 'history' ? ' is-active' : ''}`}
+            onClick={() => setSection('history')}
+          >
+            执行历史{history.total > 0 ? ` (${history.total})` : ''}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={section === 'settings'}
+            className={`ss-seg-item${section === 'settings' ? ' is-active' : ''}`}
+            onClick={() => setSection('settings')}
+          >
+            全局设置
+          </button>
+        </div>
+      </div>
+
+      {section === 'settings' ? (
       <section className="ss-surface">
         <SectionHead
           title="全局运行设置"
@@ -373,21 +430,32 @@ export default function HistorySettingsTab({
           ) : null}
         </div>
       </section>
-
+      ) : (
       <section className="ss-surface">
         <SectionHead
           title="执行历史"
-          description="每次扫描 / 重写 / 演练 / 事件的执行摘要，按开始时间倒序分页展示"
+          description="记录扫描 / 重写 / 演练与有变更的定时增量（无变更定时空跑自动跳过，最多保留 500 条）"
           actions={
-            <button
-              type="button"
-              className="ss-btn ss-btn--secondary ss-btn--sm"
-              onClick={() => void loadHistory(filterTask, page)}
-              disabled={histLoading}
-            >
-              <RefreshCw size={13} className={histLoading ? 'ss-spin' : undefined} />
-              刷新历史
-            </button>
+            <>
+              <button
+                type="button"
+                className="ss-btn ss-btn--secondary ss-btn--sm"
+                onClick={() => void loadHistory(filterTask, page)}
+                disabled={histLoading}
+              >
+                <RefreshCw size={13} className={histLoading ? 'ss-spin' : undefined} />
+                刷新历史
+              </button>
+              <button
+                type="button"
+                className="ss-btn ss-btn--ghost ss-btn--sm ss-btn--danger-text"
+                onClick={() => setConfirmClear(true)}
+                disabled={histLoading || clearing || history.total === 0}
+              >
+                <Trash2 size={13} />
+                清空历史
+              </button>
+            </>
           }
         />
 
@@ -419,7 +487,7 @@ export default function HistorySettingsTab({
           </div>
         ) : null}
 
-        <div className="ss-table-wrap">
+        <div className="ss-table-wrap" tabIndex={0} role="region" aria-label="STRM 同步执行历史">
           <table className="ss-table">
             <thead>
               <tr>
@@ -439,14 +507,14 @@ export default function HistorySettingsTab({
             </thead>
             <tbody>
               {histLoading && items.length === 0 ? (
-                <tr>
+                <tr className="ss-table-empty-row">
                   <td colSpan={12} className="ss-table-empty">
                     <Loader2 size={14} className="ss-spin" />
                     正在加载执行历史…
                   </td>
                 </tr>
               ) : items.length === 0 ? (
-                <tr>
+                <tr className="ss-table-empty-row">
                   <td colSpan={12} className="ss-table-empty">
                     {histError ? '加载失败' : '暂无执行记录'}
                   </td>
@@ -460,25 +528,29 @@ export default function HistorySettingsTab({
                       : String(item.gc_deleted ?? 0)
                   return (
                     <tr key={`${item.id}-${item.started_at}-${idx}`}>
-                      <td className="ss-nowrap ss-num" title={`结束时间 ${formatDateTime(item.finished_at)}`}>
+                      <td data-label="时间" className="ss-nowrap ss-num" title={`结束时间 ${formatDateTime(item.finished_at)}`}>
                         {formatDateTime(item.started_at)}
                       </td>
-                      <td className="ss-nowrap">{item.task_name || item.task_id || '—'}</td>
-                      <td className="ss-nowrap">{triggerLabel(item.trigger_type)}</td>
-                      <td className="ss-nowrap">
-                        <span className="ss-badge">{scanModeLabel(item.scan_mode)}</span>
-                        {item.dry_run ? <span className="ss-badge ss-badge--warn">演练</span> : null}
+                      <th scope="row" data-label="任务" className="ss-nowrap ss-td-task">
+                        {item.task_name || item.task_id || '—'}
+                      </th>
+                      <td data-label="触发" className="ss-nowrap">{triggerLabel(item.trigger_type)}</td>
+                      <td data-label="模式" className="ss-nowrap">
+                        <span className="ss-badge-group">
+                          <span className="ss-badge">{scanModeLabel(item.scan_mode)}</span>
+                          {item.dry_run ? <span className="ss-badge ss-badge--warn">演练</span> : null}
+                        </span>
                       </td>
-                      <td className="ss-nowrap">
+                      <td data-label="状态" className="ss-nowrap">
                         <span className={`ss-badge ss-badge--${st.tone}`}>{st.label}</span>
                       </td>
-                      <td className="ss-td-num ss-num">{item.processed ?? 0}</td>
-                      <td className="ss-td-num ss-num">{item.skipped ?? 0}</td>
-                      <td className="ss-td-num ss-num">{item.metadata_synced ?? 0}</td>
-                      <td className="ss-td-num ss-num">{gcText}</td>
-                      <td className={`ss-td-num ss-num${item.errors > 0 ? ' ss-text-err' : ''}`}>{item.errors ?? 0}</td>
-                      <td className="ss-td-num ss-num">{formatDuration(item.duration_ms)}</td>
-                      <td className="ss-summary-cell" title={item.summary || ''}>
+                      <td data-label="处理" className="ss-td-num ss-num">{item.processed ?? 0}</td>
+                      <td data-label="跳过" className="ss-td-num ss-num">{item.skipped ?? 0}</td>
+                      <td data-label="伴生" className="ss-td-num ss-num">{item.metadata_synced ?? 0}</td>
+                      <td data-label="GC" className="ss-td-num ss-num">{gcText}</td>
+                      <td data-label="错误" className={`ss-td-num ss-num${item.errors > 0 ? ' ss-text-err' : ''}`}>{item.errors ?? 0}</td>
+                      <td data-label="耗时" className="ss-td-num ss-num">{formatDuration(item.duration_ms)}</td>
+                      <td data-label="摘要" className="ss-summary-cell" title={item.summary || ''}>
                         {item.summary ? truncate(item.summary, 80) : '—'}
                       </td>
                     </tr>
@@ -515,6 +587,24 @@ export default function HistorySettingsTab({
           </div>
         </div>
       </section>
+      )}
+
+      {confirmClear ? (
+        <ConfirmDialog
+          title={selectedTaskName ? `清空「${selectedTaskName}」执行历史` : '清空全部执行历史'}
+          danger
+          confirmLabel="确认清空"
+          busy={clearing}
+          portalTarget={portalTarget}
+          onCancel={() => setConfirmClear(false)}
+          onConfirm={() => void handleClearHistory()}
+          message={
+            selectedTaskName
+              ? `确认清空任务「${selectedTaskName}」的 ${history.total} 条执行历史？仅删除历史日志，不会影响已生成的 STRM 文件或状态库索引。`
+              : `确认清空全部 ${history.total} 条执行历史？仅删除历史日志，不会影响已生成的 STRM 文件或状态库索引。`
+          }
+        />
+      ) : null}
     </div>
   )
 }

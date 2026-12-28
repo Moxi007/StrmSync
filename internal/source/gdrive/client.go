@@ -27,16 +27,19 @@ var (
 
 const folderMimeType = "application/vnd.google-apps.folder"
 
-// Config 是 GDrive 数据源驱动运行配置（client_secret 仅在内存使用，不落入宿主配置）。
+// Config 是 GDrive 数据源驱动运行配置（client_secret 与服务账号私钥仅在内存使用，不落入宿主配置）。
 type Config struct {
-	Enabled         bool
-	ClientID        string
-	ClientSecret    string
-	ProxyURL        string
-	ParallelWorkers int
-	TimeoutSec      int
-	MaxRetries      int
-	RootMappings    []config.GDriveRootMapping
+	Enabled            bool
+	AuthType           string // oauth | service_account
+	ClientID           string
+	ClientSecret       string
+	ServiceAccountJSON []byte
+	RedirectURL        string
+	ProxyURL           string
+	ParallelWorkers    int
+	TimeoutSec         int
+	MaxRetries         int
+	RootMappings       []config.GDriveRootMapping
 }
 
 type folderCacheEntry struct {
@@ -54,6 +57,7 @@ type Provider struct {
 	tokenPath   string
 	token       *oauthToken
 	tokenLoaded bool
+	saToken     *oauthToken
 
 	cacheMu       sync.Mutex
 	drivesCache   []SharedDrive
@@ -84,8 +88,18 @@ func (p *Provider) Name() string {
 }
 
 func normalizeConfig(cfg Config) Config {
+	switch strings.ToLower(strings.TrimSpace(cfg.AuthType)) {
+	case config.GDriveAuthTypeServiceAccount:
+		cfg.AuthType = config.GDriveAuthTypeServiceAccount
+	default:
+		cfg.AuthType = config.GDriveAuthTypeOAuth
+	}
 	cfg.ClientID = strings.TrimSpace(cfg.ClientID)
 	cfg.ClientSecret = strings.TrimSpace(cfg.ClientSecret)
+	if len(cfg.ServiceAccountJSON) > 0 {
+		cfg.ServiceAccountJSON = append([]byte(nil), cfg.ServiceAccountJSON...)
+	}
+	cfg.RedirectURL = strings.TrimSpace(cfg.RedirectURL)
 	cfg.ProxyURL = strings.TrimSpace(cfg.ProxyURL)
 	if cfg.ParallelWorkers <= 0 {
 		cfg.ParallelWorkers = config.DefaultGDriveWorkers
@@ -113,6 +127,9 @@ func (p *Provider) UpdateConfig(cfg Config) {
 	p.cfg = cfg
 	p.httpClient = client
 	p.mu.Unlock()
+	p.tokenMu.Lock()
+	p.saToken = nil
+	p.tokenMu.Unlock()
 	if old != nil {
 		old.CloseIdleConnections()
 	}

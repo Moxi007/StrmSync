@@ -31,6 +31,7 @@ export default function App({
   portalTarget?: HTMLElement | null
 }) {
   const [tab, setTab] = useState<TabKey>('tasks')
+  const [historySection, setHistorySection] = useState<'history' | 'settings'>('history')
   const [overview, setOverview] = useState<Overview | null>(null)
   const [config, setConfig] = useState<Config | null>(null)
   const [loading, setLoading] = useState(true)
@@ -38,11 +39,59 @@ export default function App({
   const [editingTask, setEditingTask] = useState<TaskConfig | null>(null)
   const [theme, setTheme] = useState<ThemeMode>(() => bridge.getTheme())
   const pollBusy = useRef(false)
+  const rootRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     const unsub = bridge.onThemeChange((next) => setTheme(next))
     return unsub
   }, [bridge])
+
+  // 精确向宿主汇报内容高度，破解 bridge.js 使用 documentElement.scrollHeight 导致的 iframe 只涨不缩死锁
+  useEffect(() => {
+    if (bridge.mode !== 'iframe' || !bridge.reportHeight) return
+    const el = rootRef.current
+    if (!el) return
+
+    let rafId = 0
+    let settleTimer = 0
+    const measureAndReport = () => {
+      const rootHeight = Math.ceil(el.getBoundingClientRect().height)
+      let modalHeight = 0
+      const modal = document.querySelector<HTMLElement>('.ss-modal')
+      if (modal) {
+        modalHeight = Math.min(820, Math.ceil(modal.getBoundingClientRect().height) + 40)
+      }
+      const next = Math.max(220, rootHeight, modalHeight)
+      bridge.reportHeight?.(next)
+    }
+    const schedule = () => {
+      if (rafId) window.cancelAnimationFrame(rafId)
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0
+        measureAndReport()
+      })
+      if (settleTimer) window.clearTimeout(settleTimer)
+      settleTimer = window.setTimeout(measureAndReport, 80)
+    }
+
+    schedule()
+    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(schedule) : null
+    ro?.observe(el)
+    const mo =
+      typeof MutationObserver === 'function'
+        ? new MutationObserver(schedule)
+        : null
+    mo?.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['open', 'class'] })
+    window.addEventListener('resize', schedule)
+
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId)
+      if (settleTimer) window.clearTimeout(settleTimer)
+      ro?.disconnect()
+      mo?.disconnect()
+      window.removeEventListener('resize', schedule)
+    }
+  }, [bridge, tab, loading, editingTask])
 
   useEffect(() => {
     let alive = true
@@ -158,7 +207,7 @@ export default function App({
   const ready = overview !== null && config !== null
 
   return (
-    <div className="ss-root" data-theme={theme}>
+    <div ref={rootRef} className="ss-root" data-theme={theme}>
       <div className="ss-shell">
         <div className="ss-topbar">
           <div className="ss-seg" role="tablist" aria-label="StrmSync 导航">
@@ -199,7 +248,14 @@ export default function App({
             <AlertTriangle size={16} className="ss-note-icon" />
             <div className="ss-note-body">
               插件总开关已关闭，定时调度、事件联动与媒体服刷新不会执行。
-              <button type="button" className="ss-link" onClick={() => setTab('history')}>
+              <button
+                type="button"
+                className="ss-link"
+                onClick={() => {
+                  setHistorySection('settings')
+                  setTab('history')
+                }}
+              >
                 前往设置开启
               </button>
             </div>
@@ -231,6 +287,7 @@ export default function App({
             overview={overview}
             portalTarget={portalTarget}
             onSaveConfig={saveConfig}
+            onConfigChange={setConfig}
             onRefreshOverview={refreshOverview}
           />
         ) : tab === 'history' && overview && config ? (
@@ -238,7 +295,10 @@ export default function App({
             bridge={bridge}
             config={config}
             overview={overview}
+            portalTarget={portalTarget}
+            initialSection={historySection}
             onSaveConfig={saveConfig}
+            onRefreshOverview={refreshOverview}
           />
         ) : null}
       </div>

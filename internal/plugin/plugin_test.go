@@ -995,3 +995,279 @@ func TestReInitFlushesOldRefresherAndDataResetClearsKV(t *testing.T) {
 		t.Fatal("OnPluginDataReset 应同步删除宿主 KV 中的 last_transfer_id")
 	}
 }
+
+func TestInitAppliesOneShotSeedConfigAndRemovesSeedFile(t *testing.T) {
+	ctx := context.Background()
+	dir, err := os.MkdirTemp("", "strmsync-seed-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(dir, "host.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var savedCfg map[string]any
+	mux := http.NewServeMux()
+	mux.HandleFunc("/host/v1/directories", func(w http.ResponseWriter, r *http.Request) {
+		writeHostJSON(w, http.StatusOK, map[string]any{"directories": []any{}})
+	})
+	mux.HandleFunc("/host/v1/config", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Config map[string]any `json:"config"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		savedCfg = body.Config
+		mu.Unlock()
+		writeHostJSON(w, http.StatusOK, map[string]any{"success": true})
+	})
+	mux.HandleFunc("/host/v1/kv/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			writeHostJSON(w, http.StatusOK, map[string]any{"found": false, "value": nil})
+			return
+		}
+		writeHostJSON(w, http.StatusOK, map[string]any{"success": true})
+	})
+	mux.HandleFunc("/host/v1/", func(w http.ResponseWriter, r *http.Request) {
+		writeHostJSON(w, http.StatusOK, map[string]any{"success": true})
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = os.RemoveAll(dir)
+	})
+	host := pluginsdk.NewHostClient(sock, "host-token")
+
+	dataDir := filepath.Join(t.TempDir(), "data")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	seedPath := filepath.Join(dataDir, seedConfigFileName)
+	seedJSON := `{
+  "workers": 16,
+  "gdrive": {
+    "enabled": true,
+    "client_id": "seed-client-id",
+    "client_secret": "seed-secret-value",
+    "redirect_url": "https://example.test/api/gdrive/auth/callback",
+    "parallel_workers": 12,
+    "root_mappings": [
+      {"id": "rm1", "name": "DriveA", "local_path": "/rclone/DriveA/Media", "drive_name": "DriveA", "folder_path": "/Media"}
+    ]
+  },
+  "tasks": [
+    {"id": "task-seed-1", "name": "Media-A", "enabled": true, "source_type": "gdrive", "src": "/rclone/DriveA/Media", "dst": "/strm/Media-A", "mode": "local"}
+  ]
+}`
+	if err := os.WriteFile(seedPath, []byte(seedJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	p := &Plugin{cfg: config.Default(), log: pluginsdk.NewLogger(io.Discard), startedAt: time.Now()}
+	if _, err := p.Init(ctx, host, pluginsdk.InitRequest{
+		PluginID: "StrmSync", StorageNamespace: "StrmSync", CoreVersion: "v2.0.0-go",
+		DataDir: dataDir, TempDir: t.TempDir(), Config: map[string]any{},
+	}); err != nil {
+		t.Fatalf("Init 失败: %v", err)
+	}
+	defer func() { _ = p.Stop(ctx) }()
+
+	if _, err := os.Stat(seedPath); !os.IsNotExist(err) {
+		t.Fatalf("导入成功后应删除 seed_config.json，实际 err=%v", err)
+	}
+	got := p.getConfig()
+	if got.Workers != 16 || !got.GDrive.Enabled || got.GDrive.ClientID != "seed-client-id" || !got.GDrive.HasClientSecret ||
+		got.GDrive.RedirectURL != "https://example.test/api/gdrive/auth/callback" || len(got.GDrive.RootMappings) != 1 ||
+		len(got.Tasks) != 1 || got.Tasks[0].Name != "Media-A" {
+		t.Fatalf("导入后配置不完整: %+v", got)
+	}
+	sec, err := p.secrets.LoadGDriveClientSecret()
+	if err != nil || sec != "seed-secret-value" {
+		t.Fatalf("client_secret 未安全落盘: sec=%q err=%v", sec, err)
+	}
+	mu.Lock()
+	rawSaved, _ := json.Marshal(savedCfg)
+	mu.Unlock()
+	if strings.Contains(string(rawSaved), "seed-secret-value") {
+		t.Fatalf("写回宿主配置不得包含明文 client_secret: %s", string(rawSaved))
+	}
+}
+
+func TestHTTPProxyImportGoogleCredentialsJSON(t *testing.T) {
+	cfg := config.Default()
+	cfg.Enabled = true
+	cfg.EventSync.OnTransferComplete = false
+	cfg.MediaRefresh.Enabled = false
+	p := newTestPlugin(t, cfg, startMockHost(t, nil))
+
+	// 导入桌面应用 OAuth JSON
+	deskJSON := `{"installed":{"client_id":"desk-123.apps.googleusercontent.com","client_secret":"desk-secret-xyz","redirect_uris":["http://localhost"]}}`
+	// 预置旧 Web OAuth 客户端与旧令牌（模拟真实切换场景）
+	if err := p.secrets.SaveGDriveClientSecret("old-web-secret"); err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := p.secrets.GDriveTokenPath()
+	if err := os.MkdirAll(filepath.Dir(tokenPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tokenPath, []byte(`{"access_token":"old","refresh_token":"old-rt","expiry":"2099-01-01T00:00:00Z"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldCfg := p.getConfig()
+	oldCfg.GDrive.Enabled = true
+	oldCfg.GDrive.AuthType = config.GDriveAuthTypeOAuth
+	oldCfg.GDrive.ClientID = "old-web-client.apps.googleusercontent.com"
+	oldCfg.GDrive.RedirectURL = "https://old.example.com/callback"
+	if err := p.applyNewConfig(context.Background(), oldCfg); err != nil {
+		t.Fatalf("预置旧 Web OAuth 配置失败: %v", err)
+	}
+	if !p.getGDriveProvider().AuthStatus().Authorized {
+		t.Fatal("预置旧令牌后应处于已授权态")
+	}
+
+	// 导入桌面应用 OAuth JSON：自动切到 http://localhost、清理旧 ClientID 令牌并直出新授权链接
+	rec := doProxy(p, http.MethodPost, "/gdrive/credentials/import", map[string]any{"json": deskJSON})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("导入 OAuth JSON 失败: %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "desk-secret-xyz") {
+		t.Fatalf("导入响应不得泄露明文 client_secret: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "redirect_uri=http%3A%2F%2Flocalhost") {
+		t.Fatalf("导入桌面应用 OAuth JSON 应直接返回 http://localhost 授权链接: %s", rec.Body.String())
+	}
+	got := p.getConfig()
+	if !got.GDrive.Enabled || got.GDrive.AuthType != config.GDriveAuthTypeOAuth ||
+		got.GDrive.ClientID != "desk-123.apps.googleusercontent.com" ||
+		got.GDrive.RedirectURL != "http://localhost" || !got.GDrive.HasClientSecret {
+		t.Fatalf("导入 OAuth JSON 后配置错误: %+v", got.GDrive)
+	}
+	sec, err := p.secrets.LoadGDriveClientSecret()
+	if err != nil || sec != "desk-secret-xyz" {
+		t.Fatalf("密钥未安全落盘: sec=%q err=%v", sec, err)
+	}
+	if p.getGDriveProvider().AuthStatus().Authorized {
+		t.Fatal("更换不同 Client ID 后应自动清理旧令牌并回到未授权态")
+	}
+	if _, err := os.Stat(tokenPath); !os.IsNotExist(err) {
+		t.Fatalf("更换不同 Client ID 后旧令牌文件应已从磁盘移除: %v", err)
+	}
+}
+
+func TestGDriveMountedTaskRespondsToTransferScrapedAndDeleteEvents(t *testing.T) {
+	ctx := context.Background()
+	src := t.TempDir()
+	dst := filepath.Join(t.TempDir(), "strm")
+	videoDir := filepath.Join(src, "Anime")
+	if err := os.MkdirAll(videoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	videoPath := filepath.Join(videoDir, "Show S01E01.mkv")
+	if err := os.WriteFile(videoPath, []byte("mkv-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.Enabled = true
+	cfg.EventSync.OnTransferComplete = true
+	cfg.EventSync.OnMediaScraped = true
+	cfg.EventSync.OnFileDeleted = true
+	cfg.MediaRefresh.Enabled = false
+	cfg.Tasks = []config.TaskConfig{{
+		ID:                 "task-gd-mount",
+		Name:               "Media-A",
+		Enabled:            true,
+		SourceType:         config.SourceTypeGDrive,
+		Src:                src,
+		Dst:                dst,
+		Mode:               config.ModeLocal,
+		PathMappings:       []config.PathMapping{{From: src, To: "/Media-A"}},
+		Extensions:         []string{".mkv"},
+		SyncMetadata:       true,
+		MetadataExtensions: []string{".nfo"},
+		MetadataMode:       config.MetadataModeCopy,
+		GC: config.GCConfig{
+			DeleteInvalidStrm:     true,
+			DeleteInvalidMetadata: true,
+			CleanEmptyDirs:        true,
+			MissThreshold:         3,
+			MaxDeleteRatio:        0.1,
+		},
+	}}
+	p := newTestPlugin(t, cfg, startMockHost(t, nil))
+	strmPath := filepath.Join(dst, "Anime", "Show S01E01.strm")
+
+	// 1. transfer.complete 对本地挂载可达的 GDrive 任务秒级生成 STRM 并按 path_mappings 映射路径
+	if err := p.OnEvent(ctx, pluginsdk.PluginEvent{
+		Type:    pluginsdk.EventTransferComplete,
+		Payload: map[string]any{"transfer_id": 10, "dest_storage": "local", "dest_path": videoPath},
+	}); err != nil {
+		t.Fatalf("transfer.complete 失败: %v", err)
+	}
+	raw, err := os.ReadFile(strmPath)
+	if err != nil || string(raw) != "/Media-A/Anime/Show S01E01.mkv" {
+		t.Fatalf("GDrive 挂载任务未秒级生成正确映射 STRM: raw=%q err=%v", string(raw), err)
+	}
+
+	// 2. media.scraped 同步补传伴生 NFO
+	nfoPath := filepath.Join(videoDir, "Show S01E01.nfo")
+	if err := os.WriteFile(nfoPath, []byte("<episodedetails/>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.OnEvent(ctx, pluginsdk.PluginEvent{
+		Type:    pluginsdk.EventMediaScraped,
+		Payload: map[string]any{"target_path": videoPath},
+	}); err != nil {
+		t.Fatalf("media.scraped 失败: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "Anime", "Show S01E01.nfo")); err != nil {
+		t.Fatalf("GDrive 挂载任务未联动同步伴生 NFO: %v", err)
+	}
+
+	// 3. download.file_deleted 联动删除 STRM、伴生与索引
+	if err := p.OnEvent(ctx, pluginsdk.PluginEvent{
+		Type:    pluginsdk.EventDownloadFileDeleted,
+		Payload: map[string]any{"storage": "local", "dest": videoPath},
+	}); err != nil {
+		t.Fatalf("download.file_deleted 失败: %v", err)
+	}
+	if _, err := os.Stat(strmPath); !os.IsNotExist(err) {
+		t.Fatalf("GDrive 挂载任务未联动删除 STRM: %v", err)
+	}
+}
+
+func TestHTTPProxyClearHistory(t *testing.T) {
+	ctx := context.Background()
+	p := newTestPlugin(t, config.Default(), startMockHost(t, nil))
+	st := p.getStore()
+	for _, tid := range []string{"t1", "t1", "t2"} {
+		if _, err := st.SaveHistory(ctx, store.ScanHistory{
+			TaskID: tid, TaskName: tid, TriggerType: "manual", ScanMode: "full", Status: "success",
+			StartedAt: 10, FinishedAt: 11, DurationMS: 5,
+		}, 500); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. 按 task_id 清空 t1
+	rec1 := doProxy(p, http.MethodDelete, "/history?task_id=t1", nil)
+	if rec1.Code != http.StatusOK || !strings.Contains(rec1.Body.String(), `"deleted":2`) {
+		t.Fatalf("按任务清空历史失败: %d %s", rec1.Code, rec1.Body.String())
+	}
+	if _, total, _ := st.ListHistory(ctx, "", 1, 10); total != 1 {
+		t.Fatalf("清空 t1 后应剩 1 条: total=%d", total)
+	}
+
+	// 2. 清空全部历史
+	rec2 := doProxy(p, http.MethodDelete, "/history", nil)
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), `"deleted":1`) {
+		t.Fatalf("清空全部历史失败: %d %s", rec2.Code, rec2.Body.String())
+	}
+	if _, total, _ := st.ListHistory(ctx, "", 1, 10); total != 0 {
+		t.Fatalf("清空全部后应为 0 条: total=%d", total)
+	}
+}

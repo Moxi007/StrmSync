@@ -812,6 +812,19 @@ func (m *Manager) processVideoEntry(
 	if existing != nil && !sourceChanged && strmExistsOnDisk && !task.OverwriteExisting {
 		run.skipped.Add(1)
 		if !dryRun {
+			// 若记录由 transfer.complete 秒级创建（file_id 为空），此处无损回填 GDrive FileID 且不重写 .strm
+			if entry.FileID != "" && existing.FileID != entry.FileID {
+				return batcher.AddUpsert(ctx, store.FileRecord{
+					TaskID:    task.ID,
+					SrcPath:   entry.SrcPath,
+					StrmPath:  strmPath,
+					FileID:    entry.FileID,
+					FileSize:  entry.Size,
+					ModTime:   entry.ModTime,
+					LastSeen:  scanStart,
+					UpdatedAt: time.Now().Unix(),
+				})
+			}
 			return batcher.AddTouch(ctx, entry.SrcPath, scanStart)
 		}
 		return nil
@@ -1036,6 +1049,19 @@ func MatchesVideoFilter(task *config.TaskConfig, entry source.Entry) bool {
 	return true
 }
 
+func isNoopCronIncremental(hist store.ScanHistory) bool {
+	return hist.TriggerType == "cron" &&
+		hist.ScanMode == "incremental" &&
+		!hist.DryRun &&
+		hist.Status == "success" &&
+		hist.Processed == 0 &&
+		hist.Skipped == 0 &&
+		hist.MetadataSynced == 0 &&
+		hist.GCDeleted == 0 &&
+		hist.GCDirsDeleted == 0 &&
+		hist.Errors == 0
+}
+
 func (m *Manager) finishHistory(
 	ctx context.Context,
 	hist store.ScanHistory,
@@ -1050,13 +1076,21 @@ func (m *Manager) finishHistory(
 	hist.Status = status
 	hist.Summary = summary
 
+	noopCron := isNoopCronIncremental(hist)
+
 	saveCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if id, err := m.store.SaveHistory(saveCtx, hist, 500); err == nil {
-		hist.ID = id
+	if !noopCron {
+		if id, err := m.store.SaveHistory(saveCtx, hist, 500); err == nil {
+			hist.ID = id
+		}
 	}
 
-	m.log.Log("INFO", "STRM 同步任务结束", map[string]any{
+	logLevel := "INFO"
+	if noopCron {
+		logLevel = "DEBUG"
+	}
+	m.log.Log(logLevel, "STRM 同步任务结束", map[string]any{
 		"task":       hist.TaskName,
 		"status":     hist.Status,
 		"mode":       hist.ScanMode,
@@ -1070,7 +1104,7 @@ func (m *Manager) finishHistory(
 		"summary":    hist.Summary,
 	})
 
-	if notifyFn != nil && !hist.DryRun {
+	if notifyFn != nil && !hist.DryRun && !noopCron {
 		cfg := m.Config()
 		shouldSend := cfg.Notify.Mode == config.NotifyModeAll || (cfg.Notify.Mode == config.NotifyModeErrorOnly && isErr)
 		if shouldSend {

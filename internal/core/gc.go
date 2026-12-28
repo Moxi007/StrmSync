@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 
@@ -205,14 +204,20 @@ func RunSafeGCWithLock(
 		}
 	}
 
-	if task.GC.CleanEmptyDirs && len(deletedPaths) > 0 {
+	if (task.GC.DeleteInvalidMetadata || task.GC.CleanEmptyDirs) && len(deletedPaths) > 0 {
 		if taskMu != nil {
 			taskMu.Lock()
 		}
-		dirsDel, dirErrs := cleanEmptyParentDirs(ctx, dstRoot, deletedPaths)
+		orphanMetaDel, dirsDel, dirErrs := cleanupOrphanDirs(
+			ctx, dstRoot, deletedPaths,
+			task.GC.DeleteInvalidMetadata,
+			task.GC.CleanEmptyDirs,
+			task.MetadataExtensions,
+		)
 		if taskMu != nil {
 			taskMu.Unlock()
 		}
+		res.DeletedMetadata += orphanMetaDel
 		res.DeletedDirs = dirsDel
 		res.Errors = append(res.Errors, dirErrs...)
 	}
@@ -268,8 +273,13 @@ func DeleteSingleEntry(
 		if task.GC.DeleteInvalidMetadata {
 			deleteRelatedCompanions(strmPath, task.MetadataExtensions)
 		}
-		if task.GC.CleanEmptyDirs {
-			_, _ = cleanEmptyParentDirs(ctx, dstRoot, []string{strmPath})
+		if task.GC.DeleteInvalidMetadata || task.GC.CleanEmptyDirs {
+			_, _, _ = cleanupOrphanDirs(
+				ctx, dstRoot, []string{strmPath},
+				task.GC.DeleteInvalidMetadata,
+				task.GC.CleanEmptyDirs,
+				task.MetadataExtensions,
+			)
 		}
 	}
 	if rec != nil {
@@ -283,23 +293,39 @@ func DeleteSingleEntry(
 	return removed, nil
 }
 
+func buildAllowedMetaExtSet(allowedExts []string) map[string]bool {
+	source := allowedExts
+	if len(source) == 0 {
+		source = config.DefaultMetadataExtensions
+	}
+	extSet := make(map[string]bool, len(source))
+	for _, e := range source {
+		low := strings.ToLower(strings.TrimSpace(e))
+		if low == "" || low == ".strm" {
+			continue
+		}
+		if !strings.HasPrefix(low, ".") {
+			low = "." + low
+		}
+		extSet[low] = true
+	}
+	return extSet
+}
+
 func deleteRelatedCompanions(strmPath string, allowedExts []string) int64 {
 	dir := filepath.Dir(strmPath)
 	strmBase := strings.ToLower(strings.TrimSuffix(filepath.Base(strmPath), filepath.Ext(strmPath)))
 	if strmBase == "" {
 		return 0
 	}
-	extSet := make(map[string]bool, len(allowedExts))
-	for _, e := range allowedExts {
-		extSet[strings.ToLower(e)] = true
-	}
+	extSet := buildAllowedMetaExtSet(allowedExts)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return 0
 	}
 	var deleted int64
 	for _, d := range entries {
-		if d.IsDir() {
+		if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		name := d.Name()
@@ -337,51 +363,161 @@ func isCompanionForBase(strmBase, candidateBase string) bool {
 	return false
 }
 
-func cleanEmptyParentDirs(ctx context.Context, dstRoot string, deletedFiles []string) (int64, []error) {
+// cleanupOrphanDirs 从已删除 STRM 所在目录自底向上清理孤儿目录级元数据（如 poster.jpg / fanart.jpg / tvshow.nfo / movie.nfo）与空目录：
+//   - 严格限定在 dstRoot 之内且绝不触碰 dstRoot 本身；
+//   - 仅当目录内无其他子目录、无 .strm、无符号链接、无非元数据文件时，才在 deleteOrphanMeta=true 时删除剩余元数据文件；
+//   - 按当前最深目录优先逐层向上，确保兄弟子目录全部清理后再检查共享父目录（如多季剧集的剧根目录）。
+func cleanupOrphanDirs(
+	ctx context.Context,
+	dstRoot string,
+	deletedFiles []string,
+	deleteOrphanMeta bool,
+	cleanEmptyDirs bool,
+	allowedExts []string,
+) (metaRemoved int64, dirsRemoved int64, errs []error) {
+	if !deleteOrphanMeta && !cleanEmptyDirs {
+		return 0, 0, nil
+	}
 	cleanRoot := config.CleanPosixPath(dstRoot)
-	dirSet := make(map[string]struct{})
+	if cleanRoot == "" {
+		return 0, 0, nil
+	}
+	var extSet map[string]bool
+	if deleteOrphanMeta {
+		extSet = buildAllowedMetaExtSet(allowedExts)
+	}
+
+	pending := make(map[string]struct{})
 	for _, f := range deletedFiles {
 		d := config.CleanPosixPath(filepath.Dir(f))
 		if config.PathSameOrUnder(d, cleanRoot) && d != cleanRoot {
-			dirSet[d] = struct{}{}
+			pending[d] = struct{}{}
 		}
 	}
-	dirs := make([]string, 0, len(dirSet))
-	for d := range dirSet {
-		dirs = append(dirs, d)
-	}
-	// 由深到浅排序清理
-	sort.Slice(dirs, func(i, j int) bool {
-		return strings.Count(dirs[i], "/") > strings.Count(dirs[j], "/")
-	})
 
-	var removed int64
-	var errs []error
-	for _, d := range dirs {
-		cur := d
-		for config.PathSameOrUnder(cur, cleanRoot) && cur != cleanRoot {
+	// 在 cleanEmptyDirs=false 模式下仅信任本轮已清空且确实无任何文件的受追踪子树目录，绝不扫描无关兄弟目录。
+	emptiedDirs := make(map[string]bool)
+	var isTrackedEmptyDir func(dir string) bool
+	isTrackedEmptyDir = func(dir string) bool {
+		if !emptiedDirs[dir] {
+			return false
+		}
+		sub, err := os.ReadDir(dir)
+		if err != nil {
+			return false
+		}
+		for _, sd := range sub {
+			if sd.Type()&os.ModeSymlink != 0 || !sd.IsDir() {
+				return false
+			}
+			if !isTrackedEmptyDir(config.CleanPosixPath(filepath.Join(dir, sd.Name()))) {
+				return false
+			}
+		}
+		return true
+	}
+
+	for len(pending) > 0 {
+		if ctx.Err() != nil {
+			return metaRemoved, dirsRemoved, errs
+		}
+		var cur string
+		maxDepth := -1
+		for d := range pending {
+			depth := strings.Count(d, "/")
+			if depth > maxDepth || (depth == maxDepth && d < cur) {
+				maxDepth = depth
+				cur = d
+			}
+		}
+		delete(pending, cur)
+
+		if !config.PathSameOrUnder(cur, cleanRoot) || cur == cleanRoot {
+			continue
+		}
+
+		entries, err := os.ReadDir(cur)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				errs = append(errs, err)
+			}
+			continue
+		}
+
+		var metaCandidates []string
+		hasBlocker := false
+
+		for _, d := range entries {
+			name := d.Name()
+			fullPath := config.CleanPosixPath(filepath.Join(cur, name))
+
+			if d.Type()&os.ModeSymlink != 0 {
+				hasBlocker = true
+				break
+			}
+			if d.IsDir() {
+				if !cleanEmptyDirs && isTrackedEmptyDir(fullPath) {
+					continue
+				}
+				hasBlocker = true
+				break
+			}
+			if !deleteOrphanMeta {
+				hasBlocker = true
+				break
+			}
+			ext := strings.ToLower(filepath.Ext(name))
+			if ext == "" || ext == ".strm" || !extSet[ext] {
+				hasBlocker = true
+				break
+			}
+			fi, iErr := d.Info()
+			if iErr != nil || !fi.Mode().IsRegular() {
+				hasBlocker = true
+				break
+			}
+			metaCandidates = append(metaCandidates, fullPath)
+		}
+
+		if hasBlocker {
+			continue
+		}
+
+		removeFailed := false
+		for _, p := range metaCandidates {
 			if ctx.Err() != nil {
-				return removed, errs
+				return metaRemoved, dirsRemoved, errs
 			}
-			entries, err := os.ReadDir(cur)
-			if err != nil {
-				if !os.IsNotExist(err) {
-					errs = append(errs, err)
+			if rErr := os.Remove(p); rErr != nil {
+				if !os.IsNotExist(rErr) {
+					errs = append(errs, rErr)
+					removeFailed = true
 				}
-				break
+			} else {
+				metaRemoved++
 			}
-			if len(entries) > 0 {
-				break
-			}
-			if err := os.Remove(cur); err != nil {
-				if !os.IsNotExist(err) {
-					errs = append(errs, err)
+		}
+		if removeFailed {
+			continue
+		}
+
+		if cleanEmptyDirs {
+			if rErr := os.Remove(cur); rErr != nil {
+				if !os.IsNotExist(rErr) {
+					errs = append(errs, rErr)
 				}
-				break
+				continue
 			}
-			removed++
-			cur = config.CleanPosixPath(filepath.Dir(cur))
+			dirsRemoved++
+		} else {
+			emptiedDirs[cur] = true
+		}
+
+		parent := config.CleanPosixPath(filepath.Dir(cur))
+		if config.PathSameOrUnder(parent, cleanRoot) && parent != cleanRoot {
+			pending[parent] = struct{}{}
 		}
 	}
-	return removed, errs
+
+	return metaRemoved, dirsRemoved, errs
 }

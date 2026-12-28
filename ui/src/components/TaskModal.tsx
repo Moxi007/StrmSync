@@ -41,6 +41,7 @@ interface CheckState {
 }
 
 const CRON_PRESETS: Array<{ label: string; expr: string }> = [
+  { label: '每分钟', expr: '* * * * *' },
   { label: '每 5 分钟', expr: '*/5 * * * *' },
   { label: '每小时', expr: '0 * * * *' },
   { label: '每天 03:00', expr: '0 3 * * *' },

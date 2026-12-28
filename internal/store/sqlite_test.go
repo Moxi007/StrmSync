@@ -253,6 +253,23 @@ func TestHistoryTrimAndGDriveStateAndPurge(t *testing.T) {
 		t.Fatalf("LatestHistoryByTask 错误: %+v", latest)
 	}
 
+	// 按任务清空与全部清空
+	deleted, err := st.ClearHistory(ctx, "t1")
+	if err != nil || deleted != 2 {
+		t.Fatalf("ClearHistory(t1) 失败: deleted=%d err=%v", deleted, err)
+	}
+	rem, remTotal, err := st.ListHistory(ctx, "", 1, 10)
+	if err != nil || remTotal != 1 || len(rem) != 1 || rem[0].TaskID != "t0" {
+		t.Fatalf("按任务清空后应仅剩 t0: total=%d items=%+v err=%v", remTotal, rem, err)
+	}
+	deletedAll, err := st.ClearHistory(ctx, "")
+	if err != nil || deletedAll != 1 {
+		t.Fatalf("ClearHistory(all) 失败: deleted=%d err=%v", deletedAll, err)
+	}
+	if _, finalTotal, err := st.ListHistory(ctx, "", 1, 10); err != nil || finalTotal != 0 {
+		t.Fatalf("全部清空后历史总数应为 0: total=%d err=%v", finalTotal, err)
+	}
+
 	// GDriveState 读写与游标更新
 	none, err := st.GetGDriveState(ctx, "taskG")
 	if err != nil || none != nil {

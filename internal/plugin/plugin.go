@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -19,7 +20,10 @@ import (
 	"github.com/Moxi007/StrmSync/internal/store"
 )
 
-const cronIDCatchupTransfers = "catchup_transfers"
+const (
+	cronIDCatchupTransfers = "catchup_transfers"
+	seedConfigFileName     = "seed_config.json"
+)
 
 // Plugin 实现 MoviePilot-Neo-Go Plugin API v1 的全套核心接口。
 type Plugin struct {
@@ -96,11 +100,20 @@ func (p *Plugin) Init(ctx context.Context, host *pluginsdk.HostClient, req plugi
 
 	cfg := config.FromMap(req.Config)
 	secrets := config.NewSecretStore(dataDir)
+	cfg = p.applySeedConfigIfPresent(ctx, host, dataDir, secrets, cfg)
 	clientSecret, err := secrets.LoadGDriveClientSecret()
 	if err != nil {
 		p.log.Log("WARN", "读取 GDrive 密钥文件失败", map[string]any{"error": err.Error()})
 	}
+	saJSON, err := secrets.LoadGDriveServiceAccount()
+	if err != nil {
+		p.log.Log("WARN", "读取 GDrive 服务账号文件失败", map[string]any{"error": err.Error()})
+	}
 	cfg.GDrive.HasClientSecret = clientSecret != ""
+	cfg.GDrive.HasServiceAccount = len(saJSON) > 0
+	if email := gdrive.ExtractServiceAccountEmail(saJSON); email != "" {
+		cfg.GDrive.ServiceAccountEmail = email
+	}
 
 	dbPath := filepath.Join(dataDir, "strmsync.db")
 	st, err := store.Open(ctx, dbPath)
@@ -115,7 +128,7 @@ func (p *Plugin) Init(ctx context.Context, host *pluginsdk.HostClient, req plugi
 	ref := refresher.New(refClient, cfg.MediaRefresh, p.log)
 
 	localProv := localfs.NewProvider(p.log)
-	gdProv := gdrive.NewProvider(buildGDriveConfig(cfg.GDrive, clientSecret), secrets.GDriveTokenPath(), st, p.log)
+	gdProv := gdrive.NewProvider(buildGDriveConfig(cfg.GDrive, clientSecret, saJSON), secrets.GDriveTokenPath(), st, p.log)
 
 	mgr := core.NewManager(cfg, st, ref, p.log)
 	mgr.RegisterProvider(localProv)
@@ -492,8 +505,10 @@ func (p *Plugin) applyNewConfig(ctx context.Context, next config.Config) error {
 	// 准备密钥变更（先读取旧值，用于任何后续失败时精确回滚，绝不在 ConfigSave 失败前破坏本地状态）
 	newSecretInput := strings.TrimSpace(next.GDrive.ClientSecretInput)
 	var prevSecret string
+	var saJSON []byte
 	if secrets != nil {
 		prevSecret, _ = secrets.LoadGDriveClientSecret()
+		saJSON, _ = secrets.LoadGDriveServiceAccount()
 	}
 	finalSecret := prevSecret
 	if newSecretInput != "" {
@@ -501,6 +516,8 @@ func (p *Plugin) applyNewConfig(ctx context.Context, next config.Config) error {
 	}
 	next.GDrive.HasClientSecret = finalSecret != ""
 	next.GDrive.ClientSecretInput = ""
+	next.GDrive.HasServiceAccount = len(saJSON) > 0
+	next.GDrive.ServiceAccountEmail = gdrive.ExtractServiceAccountEmail(saJSON)
 
 	// 1. 先持久化配置到宿主；若失败，本地密钥与 SQLite 均保持原样零破坏。
 	if host != nil {
@@ -562,20 +579,226 @@ func (p *Plugin) applyNewConfig(ctx context.Context, next config.Config) error {
 		ref.UpdateConfig(next.MediaRefresh)
 	}
 	if gdProv != nil {
-		gdProv.UpdateConfig(buildGDriveConfig(next.GDrive, finalSecret))
+		if oldCfg.GDrive.ClientID != "" && next.GDrive.ClientID != oldCfg.GDrive.ClientID {
+			// Google OAuth2 refresh_token 与签发它的 Client ID 强绑定；更换 Client ID 时自动清理旧令牌，
+			// 避免界面误显示已授权以及 1 小时后刷新报 unauthorized_client。
+			_ = gdProv.RevokeAuth()
+		}
+		gdProv.UpdateConfig(buildGDriveConfig(next.GDrive, finalSecret, saJSON))
 	}
 	return nil
 }
 
-func buildGDriveConfig(cfg config.GDriveConfig, clientSecret string) gdrive.Config {
-	return gdrive.Config{
-		Enabled:         cfg.Enabled,
-		ClientID:        cfg.ClientID,
-		ClientSecret:    clientSecret,
-		ProxyURL:        cfg.ProxyURL,
-		ParallelWorkers: cfg.ParallelWorkers,
-		TimeoutSec:      cfg.RequestTimeoutSec,
-		MaxRetries:      cfg.MaxRetries,
-		RootMappings:    append([]config.GDriveRootMapping(nil), cfg.RootMappings...),
+// importGoogleCredentialsJSON 解析并导入 Google Cloud 下载的 OAuth JSON（桌面/Web）或 Service Account JSON。
+func (p *Plugin) importGoogleCredentialsJSON(ctx context.Context, rawJSON []byte) (*gdrive.ParsedCredentials, error) {
+	parsed, err := gdrive.ParseGoogleCredentialsJSON(rawJSON)
+	if err != nil {
+		return nil, err
 	}
+	p.mu.RLock()
+	secrets := p.secrets
+	cur := p.cfg.Clone()
+	p.mu.RUnlock()
+
+	if parsed.AuthType == config.GDriveAuthTypeServiceAccount {
+		if secrets == nil {
+			return nil, errors.New("密钥存储未就绪")
+		}
+		prevSA, _ := secrets.LoadGDriveServiceAccount()
+		if err := secrets.SaveGDriveServiceAccount(parsed.RawSAJSON); err != nil {
+			return nil, fmt.Errorf("保存服务账号密钥失败: %w", err)
+		}
+		cur.GDrive.Enabled = true
+		cur.GDrive.AuthType = config.GDriveAuthTypeServiceAccount
+		cur.GDrive.HasServiceAccount = true
+		cur.GDrive.ServiceAccountEmail = parsed.ClientEmail
+		if err := p.applyNewConfig(ctx, cur); err != nil {
+			if len(prevSA) > 0 {
+				_ = secrets.SaveGDriveServiceAccount(prevSA)
+			} else {
+				_ = secrets.DeleteGDriveServiceAccount()
+			}
+			return nil, err
+		}
+		return parsed, nil
+	}
+
+	cur.GDrive.Enabled = true
+	cur.GDrive.AuthType = config.GDriveAuthTypeOAuth
+	cur.GDrive.ClientID = parsed.ClientID
+	cur.GDrive.ClientSecretInput = parsed.ClientSecret
+	cur.GDrive.RedirectURL = parsed.RedirectURL
+	if err := p.applyNewConfig(ctx, cur); err != nil {
+		return nil, err
+	}
+	return parsed, nil
+}
+
+// revokeGDriveCredentials 清除当前授权状态（OAuth 令牌，或在服务账号模式/显式要求时清除 SA 密钥）。
+func (p *Plugin) revokeGDriveCredentials(ctx context.Context, clearSA bool) error {
+	gd := p.getGDriveProvider()
+	if gd == nil {
+		return errors.New("GDrive 模块未就绪")
+	}
+	if err := gd.RevokeAuth(); err != nil {
+		return err
+	}
+	cfg := p.getConfig()
+	if clearSA || cfg.GDrive.AuthType == config.GDriveAuthTypeServiceAccount {
+		p.mu.RLock()
+		secrets := p.secrets
+		p.mu.RUnlock()
+		if secrets != nil {
+			if err := secrets.DeleteGDriveServiceAccount(); err != nil {
+				return fmt.Errorf("删除服务账号密钥失败: %w", err)
+			}
+		}
+		cfg.GDrive.HasServiceAccount = false
+		cfg.GDrive.ServiceAccountEmail = ""
+		if err := p.applyNewConfig(ctx, cfg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func buildGDriveConfig(cfg config.GDriveConfig, clientSecret string, saJSON []byte) gdrive.Config {
+	return gdrive.Config{
+		Enabled:            cfg.Enabled,
+		AuthType:           cfg.AuthType,
+		ClientID:           cfg.ClientID,
+		ClientSecret:       clientSecret,
+		ServiceAccountJSON: saJSON,
+		RedirectURL:        cfg.RedirectURL,
+		ProxyURL:           cfg.ProxyURL,
+		ParallelWorkers:    cfg.ParallelWorkers,
+		TimeoutSec:         cfg.RequestTimeoutSec,
+		MaxRetries:         cfg.MaxRetries,
+		RootMappings:       append([]config.GDriveRootMapping(nil), cfg.RootMappings...),
+	}
+}
+
+// applySeedConfigIfPresent 在插件数据目录存在一次性迁移文件 seed_config.json 时，
+// 通过官方 HostClient.ConfigSave 与隔离 SecretStore 导入 Google Drive 凭据、全局并发或任务列表，成功后立即删除源文件。
+func (p *Plugin) applySeedConfigIfPresent(
+	ctx context.Context,
+	host *pluginsdk.HostClient,
+	dataDir string,
+	secrets *config.SecretStore,
+	cfg config.Config,
+) config.Config {
+	seedPath := filepath.Join(dataDir, seedConfigFileName)
+	raw, err := os.ReadFile(seedPath)
+	if err != nil {
+		return cfg
+	}
+	var seed struct {
+		Workers int                  `json:"workers,omitempty"`
+		GDrive  *config.GDriveConfig `json:"gdrive,omitempty"`
+		Tasks   []config.TaskConfig  `json:"tasks,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &seed); err != nil || (seed.GDrive == nil && len(seed.Tasks) == 0 && seed.Workers <= 0) {
+		p.log.Log("WARN", "忽略格式无效的一次性迁移文件 seed_config.json", nil)
+		return cfg
+	}
+
+	next := cfg.Clone()
+	if seed.Workers > 0 {
+		next.Workers = seed.Workers
+	}
+	var secretInput string
+	if seed.GDrive != nil {
+		next.GDrive.Enabled = seed.GDrive.Enabled
+		if v := strings.TrimSpace(seed.GDrive.AuthType); v != "" {
+			next.GDrive.AuthType = v
+		}
+		if v := strings.TrimSpace(seed.GDrive.ClientID); v != "" {
+			next.GDrive.ClientID = v
+		}
+		if v := strings.TrimSpace(seed.GDrive.RedirectURL); v != "" {
+			next.GDrive.RedirectURL = v
+		}
+		if v := strings.TrimSpace(seed.GDrive.ProxyURL); v != "" {
+			next.GDrive.ProxyURL = v
+		}
+		if seed.GDrive.ParallelWorkers > 0 {
+			next.GDrive.ParallelWorkers = seed.GDrive.ParallelWorkers
+		}
+		if seed.GDrive.RequestTimeoutSec > 0 {
+			next.GDrive.RequestTimeoutSec = seed.GDrive.RequestTimeoutSec
+		}
+		if seed.GDrive.MaxRetries >= 0 {
+			next.GDrive.MaxRetries = seed.GDrive.MaxRetries
+		}
+		if len(seed.GDrive.RootMappings) > 0 {
+			next.GDrive.RootMappings = append([]config.GDriveRootMapping(nil), seed.GDrive.RootMappings...)
+		}
+		secretInput = strings.TrimSpace(seed.GDrive.ClientSecretInput)
+		next.GDrive.ClientSecretInput = ""
+	}
+	if len(seed.Tasks) > 0 {
+		for _, incoming := range seed.Tasks {
+			replaced := false
+			for i := range next.Tasks {
+				if (incoming.ID != "" && next.Tasks[i].ID == incoming.ID) ||
+					(incoming.Name != "" && strings.EqualFold(next.Tasks[i].Name, incoming.Name)) {
+					next.Tasks[i] = incoming
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				next.Tasks = append(next.Tasks, incoming)
+			}
+		}
+	}
+
+	next.Normalize()
+	if err := next.Validate(); err != nil {
+		p.log.Log("WARN", "一次性迁移配置校验失败，已跳过", map[string]any{"error": err.Error()})
+		return cfg
+	}
+
+	// 导入任务时同样执行原生 STRM 共存冲突护栏（fail-closed）
+	if len(seed.Tasks) > 0 {
+		if host == nil {
+			p.log.Log("WARN", "一次性迁移任务失败：宿主能力桥不可用，无法执行原生 STRM 冲突校验", nil)
+			return cfg
+		}
+		dirs, dErr := host.ListDirectories(ctx)
+		if dErr != nil {
+			p.log.Log("WARN", "一次性迁移任务等待宿主目录冲突校验就绪", map[string]any{"error": dErr.Error()})
+			return cfg
+		}
+		if conflicts := CheckHostDirConflicts(next.Tasks, dirs); len(conflicts) > 0 {
+			p.log.Log("WARN", "一次性迁移任务命中原生 STRM 冲突，已拦截", map[string]any{
+				"task":   conflicts[0].TaskName,
+				"dst":    conflicts[0].TaskDst,
+				"native": conflicts[0].NativeStrmPath,
+			})
+			return cfg
+		}
+	}
+
+	if secretInput != "" && secrets != nil {
+		if err := secrets.SaveGDriveClientSecret(secretInput); err != nil {
+			p.log.Log("WARN", "一次性迁移保存 GDrive 密钥失败", map[string]any{"error": err.Error()})
+			return cfg
+		}
+		next.GDrive.HasClientSecret = true
+	}
+
+	if host != nil {
+		if err := host.ConfigSave(ctx, next.ToMap()); err != nil {
+			p.log.Log("WARN", "一次性迁移写回宿主配置失败（等待授权或重试）", map[string]any{"error": err.Error()})
+			return next
+		}
+	}
+	_ = os.Remove(seedPath)
+	p.log.Log("INFO", "已从 seed_config.json 导入配置并清理迁移文件", map[string]any{
+		"gdrive_enabled": next.GDrive.Enabled,
+		"root_mappings":  len(next.GDrive.RootMappings),
+		"tasks":          len(next.Tasks),
+	})
+	return next
 }

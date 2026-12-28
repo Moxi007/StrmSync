@@ -65,10 +65,14 @@ export interface GDriveRootMapping {
 
 export interface GDriveConfig {
   enabled: boolean
+  auth_type?: 'oauth' | 'service_account' | string
   client_id?: string
   has_client_secret?: boolean
   /** 仅写入入参；GET /config 永远不返回明文 */
   client_secret?: string
+  has_service_account?: boolean
+  service_account_email?: string
+  redirect_url?: string
   proxy_url?: string
   parallel_workers: number
   request_timeout_sec: number
@@ -157,6 +161,7 @@ export interface TaskView extends TaskConfig {
 export interface GDriveAuthStatus {
   authorized?: boolean
   enabled?: boolean
+  auth_type?: 'oauth' | 'service_account' | string
   expires_at?: number | string
   token_expiry?: number | string
   expiry?: number | string

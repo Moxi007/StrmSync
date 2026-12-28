@@ -3,7 +3,14 @@ package gdrive
 import (
 	"bytes"
 	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -365,7 +372,7 @@ func TestOAuthExchangeRefreshRevokeAndStatus(t *testing.T) {
 			switch form.Get("grant_type") {
 			case "authorization_code":
 				if form.Get("code") != "abc123" || form.Get("client_id") != "client-1" ||
-					form.Get("client_secret") != "secret-1" || form.Get("redirect_uri") != oobRedirectURI {
+					form.Get("client_secret") != "secret-1" || form.Get("redirect_uri") != defaultRedirectURI {
 					writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant", "error_description": "bad code"})
 					return
 				}
@@ -420,7 +427,7 @@ func TestOAuthExchangeRefreshRevokeAndStatus(t *testing.T) {
 		t.Fatalf("AuthURL 路径错误: %s", authURL)
 	}
 	q := parsed.Query()
-	if q.Get("client_id") != "client-1" || q.Get("redirect_uri") != oobRedirectURI ||
+	if q.Get("client_id") != "client-1" || q.Get("redirect_uri") != defaultRedirectURI ||
 		q.Get("response_type") != "code" || q.Get("scope") != driveScope ||
 		q.Get("access_type") != "offline" || q.Get("prompt") != "consent" {
 		t.Fatalf("AuthURL 查询参数错误: %s", authURL)
@@ -457,7 +464,7 @@ func TestOAuthExchangeRefreshRevokeAndStatus(t *testing.T) {
 	mu.Lock()
 	firstForm := forms[0]
 	mu.Unlock()
-	if firstForm.Get("grant_type") != "authorization_code" || firstForm.Get("redirect_uri") != oobRedirectURI {
+	if firstForm.Get("grant_type") != "authorization_code" || firstForm.Get("redirect_uri") != defaultRedirectURI {
 		t.Fatalf("换码请求表单错误: %v", firstForm)
 	}
 
@@ -1365,5 +1372,167 @@ func TestFullScanFolderPersistErrorReturnsError(t *testing.T) {
 	}
 	if sum.ListErrors == 0 {
 		t.Fatalf("文件夹映射持久化失败应递增 ListErrors，实际 sum=%+v", sum)
+	}
+}
+
+func TestOAuthCustomRedirectURLAndCallbackURLCodeExtraction(t *testing.T) {
+	ctx := context.Background()
+	const customRedirect = "https://strm.example.test/api/gdrive/auth/callback"
+	var gotRedirect, gotCode string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/oauth/token" {
+			writeJSONResp(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+			return
+		}
+		_ = r.ParseForm()
+		gotRedirect = r.PostForm.Get("redirect_uri")
+		gotCode = r.PostForm.Get("code")
+		writeJSONResp(w, http.StatusOK, map[string]any{
+			"access_token":  "web-access",
+			"refresh_token": "web-refresh",
+			"token_type":    "Bearer",
+			"expires_in":    3600,
+		})
+	}))
+	defer srv.Close()
+	overrideEndpoints(t, srv)
+
+	tokenPath := filepath.Join(t.TempDir(), "secrets", "gdrive_token.json")
+	p := NewProvider(Config{
+		Enabled:      true,
+		ClientID:     "web-client-id",
+		ClientSecret: "web-client-secret",
+		RedirectURL:  customRedirect,
+		TimeoutSec:   5,
+	}, tokenPath, nil, nil)
+
+	u, err := p.AuthURL()
+	if err != nil {
+		t.Fatalf("AuthURL 失败: %v", err)
+	}
+	parsed, err := url.Parse(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Query().Get("redirect_uri") != customRedirect {
+		t.Fatalf("AuthURL redirect_uri=%q, want %q", parsed.Query().Get("redirect_uri"), customRedirect)
+	}
+
+	// 直接粘贴完整回调 URL 应自动提取 code 并携带相同 redirect_uri 换取令牌
+	fullCallback := customRedirect + "?code=4%2F0AfJohX-demo&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive.readonly"
+	if err := p.ExchangeCode(ctx, fullCallback); err != nil {
+		t.Fatalf("使用完整回调 URL 换码失败: %v", err)
+	}
+	if gotRedirect != customRedirect || gotCode != "4/0AfJohX-demo" {
+		t.Fatalf("换码参数异常: redirect_uri=%q code=%q", gotRedirect, gotCode)
+	}
+	if !p.AuthStatus().Authorized {
+		t.Fatal("换码后应处于已授权状态")
+	}
+}
+
+func TestServiceAccountJWTMintAndParseGoogleCredentialsJSON(t *testing.T) {
+	ctx := context.Background()
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8})
+
+	saRaw, err := json.Marshal(map[string]any{
+		"type":         "service_account",
+		"client_email": "strmsync-bot@demo-proj.iam.gserviceaccount.com",
+		"private_key":  string(pemBytes),
+		"token_uri":    defaultGoogleToken,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 解析 Service Account JSON
+	parsedSA, err := ParseGoogleCredentialsJSON(saRaw)
+	if err != nil || parsedSA.AuthType != config.GDriveAuthTypeServiceAccount || parsedSA.ClientEmail != "strmsync-bot@demo-proj.iam.gserviceaccount.com" {
+		t.Fatalf("解析 Service Account JSON 失败: parsed=%+v err=%v", parsedSA, err)
+	}
+	// 2. 解析桌面应用 JSON（默认走 http://localhost）
+	parsedInst, err := ParseGoogleCredentialsJSON([]byte(`{"installed":{"client_id":"desk-cid","client_secret":"desk-sec","redirect_uris":["http://localhost"]}}`))
+	if err != nil || parsedInst.AuthType != config.GDriveAuthTypeOAuth || parsedInst.ClientID != "desk-cid" || parsedInst.RedirectURL != defaultRedirectURI {
+		t.Fatalf("解析桌面应用 JSON 失败: parsed=%+v err=%v", parsedInst, err)
+	}
+	// 3. 解析 Web 应用 JSON（保留已登记回调 URI）
+	parsedWeb, err := ParseGoogleCredentialsJSON([]byte(`{"web":{"client_id":"web-cid","client_secret":"web-sec","redirect_uris":["https://example.test/cb"]}}`))
+	if err != nil || parsedWeb.RedirectURL != "https://example.test/cb" {
+		t.Fatalf("解析 Web 应用 JSON 失败: parsed=%+v err=%v", parsedWeb, err)
+	}
+
+	// 4. 真实 RS256 JWT 签发与验签 + 自动调 Drive API
+	tokenHits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth/token":
+			tokenHits++
+			_ = r.ParseForm()
+			if r.PostForm.Get("grant_type") != jwtBearerGrantType {
+				writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "bad_grant_type"})
+				return
+			}
+			assertion := r.PostForm.Get("assertion")
+			parts := strings.Split(assertion, ".")
+			if len(parts) != 3 {
+				writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "bad_jwt"})
+				return
+			}
+			sig, decErr := base64.RawURLEncoding.DecodeString(parts[2])
+			if decErr != nil {
+				writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "bad_sig_b64"})
+				return
+			}
+			h := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+			if vErr := rsa.VerifyPKCS1v15(&priv.PublicKey, crypto.SHA256, h[:], sig); vErr != nil {
+				writeJSONResp(w, http.StatusUnauthorized, map[string]any{"error": "sig_verify_failed"})
+				return
+			}
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"access_token": "sa-access-token",
+				"token_type":   "Bearer",
+				"expires_in":   3600,
+			})
+		case "/drive/v3/drives":
+			if r.Header.Get("Authorization") != "Bearer sa-access-token" {
+				writeJSONResp(w, http.StatusUnauthorized, map[string]any{"error": map[string]any{"code": 401, "message": "bad token"}})
+				return
+			}
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"drives": []map[string]any{{"id": "sd-1", "name": "SharedTeam"}},
+			})
+		default:
+			writeJSONResp(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		}
+	}))
+	defer srv.Close()
+	overrideEndpoints(t, srv)
+
+	p := NewProvider(Config{
+		Enabled:            true,
+		AuthType:           config.GDriveAuthTypeServiceAccount,
+		ServiceAccountJSON: saRaw,
+		TimeoutSec:         5,
+	}, filepath.Join(t.TempDir(), "unused.json"), nil, nil)
+
+	st := p.AuthStatus()
+	if !st.Authorized || !st.Configured || st.AuthType != config.GDriveAuthTypeServiceAccount || st.Email != "strmsync-bot@demo-proj.iam.gserviceaccount.com" {
+		t.Fatalf("SA 授权状态异常: %+v", st)
+	}
+	drives, err := p.ListSharedDrives(ctx)
+	if err != nil {
+		t.Fatalf("SA 拉取共享硬盘失败: %v", err)
+	}
+	if len(drives) != 2 || drives[1].Name != "SharedTeam" || tokenHits != 1 {
+		t.Fatalf("SA 拉取共享硬盘结果异常: drives=%+v tokenHits=%d", drives, tokenHits)
 	}
 }
