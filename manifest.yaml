@@ -1,0 +1,111 @@
+api_version: 1
+runtime: binary
+id: StrmSync
+storage_namespace: StrmSync
+name: 多源 STRM 同步
+version: 1.0.0
+min_core_version: "1.0.15"
+description: 面向本地挂载盘（rclone / CD2 / OpenList）与 Google Drive（含共享硬盘与 Changes 增量）的高性能 STRM 生成、伴生元数据同步与安全 GC 插件，与 MoviePilot 原生 115 / 移动云盘 STRM 互补共存。
+author: Moxi007
+author_url: https://github.com/Moxi007/StrmSync
+icon: icon.png
+label: STRM,Google Drive,挂载盘,同步
+order: 60
+auth_level: 1
+binary: strmsync
+
+permissions:
+  - kv:read
+  - kv:write
+  - config:read
+  - config:write
+  - storage:read
+  - transfer:read
+  - mediaserver:write
+  - notify:send
+  - ui:esm
+
+events:
+  - transfer.complete
+  - media.scraped
+  - download.file_deleted
+
+hooks:
+  - plugin.data.reset
+
+resources:
+  max_memory_mb: 512
+
+http_proxy:
+  enabled: true
+  max_body_mb: 16
+  max_concurrency: 8
+  routes:
+    - prefix: /
+      min_role: admin
+
+cron_jobs:
+  - id: catchup_transfers
+    name: 整理记录游标补拉
+    expr: "*/15 * * * *"
+    description: 补拉插件停机或重启期间遗漏的整理入库记录
+
+workflow_actions:
+  - id: run_scan
+    name: 执行 STRM 扫描同步
+    description: 触发指定任务或全部已启用任务的 STRM 生成、伴生同步与安全 GC（支持 dry_run 演练）
+    action: /workflow/run_scan
+    input_schema:
+      type: object
+      properties:
+        task_id:
+          type: string
+          description: 目标任务 ID 或名称（留空表示执行全部已启用任务）
+        dry_run:
+          type: boolean
+          description: 为 true 时仅模拟计算变更，不写入或删除任何文件
+        rewrite_only:
+          type: boolean
+          description: 为 true 时按最新模板重写索引内已有 STRM，不重扫数据源
+
+mcp_tools:
+  - name: status
+    description: 查询 StrmSync 各任务运行状态、已索引 STRM 总数、GDrive 授权与宿主共存状态（只读）
+    read_only: true
+    action: /mcp/status
+    input_schema:
+      type: object
+      properties: {}
+  - name: run_scan
+    description: 触发指定 StrmSync 任务执行扫描或演练（支持 dry_run / rewrite_only）
+    read_only: false
+    action: /mcp/run_scan
+    input_schema:
+      type: object
+      properties:
+        task_id:
+          type: string
+          description: 目标任务 ID 或名称
+        dry_run:
+          type: boolean
+          description: 是否仅演练不写入文件
+        rewrite_only:
+          type: boolean
+          description: 是否仅按模板重写存量 STRM
+      required:
+        - task_id
+
+sidebar_nav:
+  - nav_key: main
+    title: STRM 同步
+    icon: cloud
+    section: cloud
+    permission: admin
+    order: 60
+
+ui:
+  mode: hybrid
+  esm_entry: ui/dist/index.mjs
+  esm_css: ui/dist/style.css
+  iframe_entry: ui/index.html
+  mount_protocol: mount

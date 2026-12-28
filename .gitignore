@@ -1,0 +1,21 @@
+# Binaries & build outputs
+/strmsync
+/dist/
+*.tar.gz
+*.db
+*.db-wal
+*.db-shm
+
+# Frontend build outputs & deps
+ui/node_modules/
+ui/dist/
+ui/dist-iframe/
+ui/index.html
+ui/assets/
+ui/.vite/
+
+# Local secrets & OS junk
+secrets/
+*.local
+.DS_Store
+.env

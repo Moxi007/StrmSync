@@ -1,0 +1,259 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  AlertTriangle,
+  Cloud,
+  History,
+  ListTodo,
+  Loader2,
+  RefreshCw,
+} from 'lucide-react'
+import type { PluginBridge } from './bridge'
+import type { Config, Overview, TaskConfig, TaskView, ThemeMode } from './types'
+import { cloneTask, errText, newTaskDraft } from './utils'
+import GDriveTab from './components/GDriveTab'
+import HistorySettingsTab from './components/HistorySettingsTab'
+import TaskModal from './components/TaskModal'
+import TasksTab from './components/TasksTab'
+
+type TabKey = 'tasks' | 'gdrive' | 'history'
+
+const TABS: Array<{ key: TabKey; label: string; icon: typeof ListTodo }> = [
+  { key: 'tasks', label: '任务管理', icon: ListTodo },
+  { key: 'gdrive', label: 'Google Drive', icon: Cloud },
+  { key: 'history', label: '历史与设置', icon: History },
+]
+
+export default function App({
+  bridge,
+  portalTarget,
+}: {
+  bridge: PluginBridge
+  portalTarget?: HTMLElement | null
+}) {
+  const [tab, setTab] = useState<TabKey>('tasks')
+  const [overview, setOverview] = useState<Overview | null>(null)
+  const [config, setConfig] = useState<Config | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [editingTask, setEditingTask] = useState<TaskConfig | null>(null)
+  const [theme, setTheme] = useState<ThemeMode>(() => bridge.getTheme())
+  const pollBusy = useRef(false)
+
+  useEffect(() => {
+    const unsub = bridge.onThemeChange((next) => setTheme(next))
+    return unsub
+  }, [bridge])
+
+  useEffect(() => {
+    let alive = true
+    setLoading(true)
+    Promise.all([
+      bridge.request<Overview>('/overview'),
+      bridge.request<Config>('/config'),
+    ])
+      .then(([ov, cfg]) => {
+        if (!alive) return
+        setOverview(ov.data)
+        setConfig(cfg.data)
+        setError('')
+      })
+      .catch((err) => {
+        if (!alive) return
+        setError(errText(err))
+      })
+      .finally(() => {
+        if (alive) setLoading(false)
+      })
+    return () => {
+      alive = false
+    }
+  }, [bridge])
+
+  const refreshOverview = useCallback(async () => {
+    const res = await bridge.request<Overview>('/overview')
+    setOverview(res.data)
+  }, [bridge])
+
+  const refreshAll = useCallback(async () => {
+    const [ov, cfg] = await Promise.all([
+      bridge.request<Overview>('/overview'),
+      bridge.request<Config>('/config'),
+    ])
+    setOverview(ov.data)
+    setConfig(cfg.data)
+    setError('')
+  }, [bridge])
+
+  const handleRetry = async () => {
+    setLoading(true)
+    try {
+      await refreshAll()
+    } catch (err) {
+      setError(errText(err))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const anyActive = Boolean(
+    overview &&
+      ((overview.active_count || 0) > 0 || (overview.tasks || []).some((t) => Boolean(t.active))),
+  )
+
+  useEffect(() => {
+    if (!anyActive) return
+    const timer = window.setInterval(() => {
+      if (pollBusy.current) return
+      pollBusy.current = true
+      bridge
+        .request<Overview>('/overview')
+        .then((res) => setOverview(res.data))
+        .catch(() => {})
+        .finally(() => {
+          pollBusy.current = false
+        })
+    }, 1500)
+    return () => window.clearInterval(timer)
+  }, [anyActive, bridge])
+
+  const saveConfig = useCallback(
+    async (next: Config): Promise<Config> => {
+      const res = await bridge.request<Config>('/config', { method: 'PUT', body: next })
+      setConfig(res.data)
+      bridge.toast('success', res.message || '配置已保存并热生效')
+      await refreshOverview().catch(() => {})
+      return res.data
+    },
+    [bridge, refreshOverview],
+  )
+
+  const handleNewTask = () => {
+    setEditingTask(newTaskDraft())
+  }
+
+  const handleEditTask = (taskId: string) => {
+    const source = config?.tasks.find((t) => t.id === taskId)
+    if (!source) {
+      bridge.toast('error', '未找到任务配置，请刷新后重试')
+      return
+    }
+    setEditingTask(cloneTask(source))
+  }
+
+  const handleSaveTask = async (task: TaskConfig) => {
+    if (!config) throw new Error('配置尚未加载')
+    const exists = Boolean(task.id) && config.tasks.some((t) => t.id === task.id)
+    const tasks = exists
+      ? config.tasks.map((t) => (t.id === task.id ? task : t))
+      : [...config.tasks, task]
+    await saveConfig({ ...config, tasks })
+    setEditingTask(null)
+  }
+
+  const handleDeleteTask = async (task: TaskView) => {
+    if (!config) throw new Error('配置尚未加载')
+    await saveConfig({ ...config, tasks: config.tasks.filter((t) => t.id !== task.id) })
+  }
+
+  const ready = overview !== null && config !== null
+
+  return (
+    <div className="ss-root" data-theme={theme}>
+      <div className="ss-shell">
+        <div className="ss-topbar">
+          <div className="ss-seg" role="tablist" aria-label="StrmSync 导航">
+            {TABS.map((item) => {
+              const Icon = item.icon
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === item.key}
+                  className={`ss-seg-item${tab === item.key ? ' is-active' : ''}`}
+                  onClick={() => setTab(item.key)}
+                >
+                  <Icon size={15} />
+                  {item.label}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+
+        {error ? (
+          <div className="ss-note ss-note--err" role="alert">
+            <AlertTriangle size={16} className="ss-note-icon" />
+            <div className="ss-note-body">
+              读取 StrmSync 状态失败：{error}
+              <button type="button" className="ss-link" onClick={() => void handleRetry()} disabled={loading}>
+                <RefreshCw size={12} />
+                重试
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {ready && overview && overview.enabled === false ? (
+          <div className="ss-note ss-note--warn" role="status">
+            <AlertTriangle size={16} className="ss-note-icon" />
+            <div className="ss-note-body">
+              插件总开关已关闭，定时调度、事件联动与媒体服刷新不会执行。
+              <button type="button" className="ss-link" onClick={() => setTab('history')}>
+                前往设置开启
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {!ready ? (
+          loading || !error ? (
+            <div className="ss-loading">
+              <Loader2 size={16} className="ss-spin" />
+              正在读取 StrmSync 状态…
+            </div>
+          ) : null
+        ) : tab === 'tasks' && overview && config ? (
+          <TasksTab
+            bridge={bridge}
+            overview={overview}
+            config={config}
+            portalTarget={portalTarget}
+            onRefresh={refreshAll}
+            onNewTask={handleNewTask}
+            onEditTask={handleEditTask}
+            onDeleteTask={handleDeleteTask}
+          />
+        ) : tab === 'gdrive' && overview && config ? (
+          <GDriveTab
+            bridge={bridge}
+            config={config}
+            overview={overview}
+            portalTarget={portalTarget}
+            onSaveConfig={saveConfig}
+            onRefreshOverview={refreshOverview}
+          />
+        ) : tab === 'history' && overview && config ? (
+          <HistorySettingsTab
+            bridge={bridge}
+            config={config}
+            overview={overview}
+            onSaveConfig={saveConfig}
+          />
+        ) : null}
+      </div>
+
+      {editingTask && config ? (
+        <TaskModal
+          key={editingTask.id || 'new-task'}
+          bridge={bridge}
+          task={editingTask}
+          config={config}
+          portalTarget={portalTarget}
+          onClose={() => setEditingTask(null)}
+          onSave={handleSaveTask}
+        />
+      ) : null}
+    </div>
+  )
+}

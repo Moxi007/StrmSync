@@ -1,0 +1,581 @@
+package plugin
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
+	"github.com/Moxi007/StrmSync/internal/config"
+	"github.com/Moxi007/StrmSync/internal/core"
+	"github.com/Moxi007/StrmSync/internal/refresher"
+	"github.com/Moxi007/StrmSync/internal/source/gdrive"
+	"github.com/Moxi007/StrmSync/internal/source/localfs"
+	"github.com/Moxi007/StrmSync/internal/store"
+)
+
+const cronIDCatchupTransfers = "catchup_transfers"
+
+// Plugin 实现 MoviePilot-Neo-Go Plugin API v1 的全套核心接口。
+type Plugin struct {
+	mu                sync.RWMutex
+	cfgOpMu           sync.Mutex   // 串行化配置变更与数据重置，防并发覆写或边删边跑
+	eventMu           sync.RWMutex // 协调异步事件/补拉与 Stop/DataReset 生命周期互斥
+	transferMu        sync.Mutex   // 串行化整理事件与游标补拉，防止游标乱序推进
+	bgCancel          context.CancelFunc
+	bgWG              sync.WaitGroup
+	host              *pluginsdk.HostClient
+	dataDir           string
+	tempDir           string
+	cfg               config.Config
+	secrets           *config.SecretStore
+	store             *store.Store
+	refresher         *refresher.Debouncer
+	manager           *core.Manager
+	gdriveProvider    *gdrive.Provider
+	lastTransferID    int64
+	cursorInitialized bool
+	log               *pluginsdk.Logger
+	startedAt         time.Time
+}
+
+var (
+	_ pluginsdk.Plugin                = (*Plugin)(nil)
+	_ pluginsdk.HTTPProxyPlugin       = (*Plugin)(nil)
+	_ pluginsdk.EventPlugin           = (*Plugin)(nil)
+	_ pluginsdk.CronPlugin            = (*Plugin)(nil)
+	_ pluginsdk.RuntimeStatusPlugin   = (*Plugin)(nil)
+	_ pluginsdk.UISchemaPlugin        = (*Plugin)(nil)
+	_ pluginsdk.PluginDataResetPlugin = (*Plugin)(nil)
+)
+
+func New() *Plugin {
+	return &Plugin{
+		cfg:       config.Default(),
+		log:       pluginsdk.NewLogger(os.Stdout),
+		startedAt: time.Now(),
+	}
+}
+
+func (p *Plugin) Manifest() pluginsdk.Manifest {
+	if exeDir := strings.TrimSpace(os.Getenv(pluginsdk.EnvPluginDir)); exeDir != "" {
+		if m, err := pluginsdk.LoadManifestFile(filepath.Join(exeDir, "manifest.yaml")); err == nil && m != nil {
+			return *m
+		}
+	}
+	if m, err := pluginsdk.LoadManifestFile("manifest.yaml"); err == nil && m != nil {
+		return *m
+	}
+	return pluginsdk.Manifest{
+		APIVersion:       pluginsdk.CurrentAPIVersion,
+		ID:               "StrmSync",
+		Name:             "多源 STRM 同步",
+		Version:          "1.0.0",
+		Runtime:          pluginsdk.RuntimeBinary,
+		Binary:           "strmsync",
+		StorageNamespace: "StrmSync",
+	}
+}
+
+func (p *Plugin) Init(ctx context.Context, host *pluginsdk.HostClient, req pluginsdk.InitRequest) (*pluginsdk.InitResponse, error) {
+	dataDir := strings.TrimSpace(req.DataDir)
+	if dataDir == "" {
+		dataDir = strings.TrimSpace(os.Getenv(pluginsdk.EnvPluginDataDir))
+	}
+	if dataDir == "" {
+		dataDir = filepath.Join(os.TempDir(), "strmsync-data")
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("准备插件数据目录失败: %w", err)
+	}
+
+	cfg := config.FromMap(req.Config)
+	secrets := config.NewSecretStore(dataDir)
+	clientSecret, err := secrets.LoadGDriveClientSecret()
+	if err != nil {
+		p.log.Log("WARN", "读取 GDrive 密钥文件失败", map[string]any{"error": err.Error()})
+	}
+	cfg.GDrive.HasClientSecret = clientSecret != ""
+
+	dbPath := filepath.Join(dataDir, "strmsync.db")
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("打开插件状态库失败: %w", err)
+	}
+
+	var refClient refresher.RefreshClient
+	if host != nil {
+		refClient = host
+	}
+	ref := refresher.New(refClient, cfg.MediaRefresh, p.log)
+
+	localProv := localfs.NewProvider(p.log)
+	gdProv := gdrive.NewProvider(buildGDriveConfig(cfg.GDrive, clientSecret), secrets.GDriveTokenPath(), st, p.log)
+
+	mgr := core.NewManager(cfg, st, ref, p.log)
+	mgr.RegisterProvider(localProv)
+	mgr.RegisterProvider(gdProv)
+	mgr.SetConflictCheckFunc(p.checkTaskConflictAgainstHost)
+	mgr.SetNotifyFunc(p.sendHostNotify)
+
+	var savedCursor int64
+	cursorInit := false
+	if host != nil {
+		if found, kErr := host.KVGet(ctx, kvKeyLastTransferID, &savedCursor); kErr == nil && found {
+			cursorInit = true
+		}
+	}
+
+	// 先取消旧后台异步补拉并等待其退出，避免旧实例并发写回新状态
+	p.mu.Lock()
+	oldBgCancel := p.bgCancel
+	p.bgCancel = nil
+	p.mu.Unlock()
+	if oldBgCancel != nil {
+		oldBgCancel()
+	}
+	p.bgWG.Wait()
+
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+
+	p.eventMu.Lock()
+	p.mu.Lock()
+	oldMgr := p.manager
+	oldRef := p.refresher
+	oldStore := p.store
+	p.bgCancel = bgCancel
+	p.host = host
+	p.dataDir = dataDir
+	p.tempDir = strings.TrimSpace(req.TempDir)
+	p.cfg = cfg
+	p.secrets = secrets
+	p.store = st
+	p.refresher = ref
+	p.manager = mgr
+	p.gdriveProvider = gdProv
+	p.lastTransferID = savedCursor
+	p.cursorInitialized = cursorInit
+	p.mu.Unlock()
+	p.eventMu.Unlock()
+
+	if oldMgr != nil {
+		oldMgr.StopAll()
+	}
+	if oldRef != nil {
+		flushCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_ = oldRef.CloseWithFlush(flushCtx)
+		cancel()
+	}
+	if oldStore != nil {
+		_ = oldStore.Close()
+	}
+
+	// 启动后异步执行一次轻量游标补拉（避免阻塞 Init 5 秒握手超时），受 bgCtx 与 bgWG 生命周期管控
+	if host != nil && cfg.Enabled && cfg.EventSync.OnTransferComplete {
+		p.bgWG.Add(1)
+		go func() {
+			defer p.bgWG.Done()
+			cCtx, cancel := context.WithTimeout(bgCtx, 20*time.Second)
+			defer cancel()
+			p.catchupTransfers(cCtx)
+		}()
+	}
+
+	p.log.Log("INFO", "StrmSync 插件初始化完成", map[string]any{
+		"enabled": cfg.Enabled,
+		"tasks":   len(cfg.Tasks),
+		"gdrive":  cfg.GDrive.Enabled,
+	})
+
+	enabled, nav, crons := p.RuntimeStatus(ctx)
+	return &pluginsdk.InitResponse{
+		OK:         true,
+		Enabled:    enabled,
+		SidebarNav: nav,
+		CronJobs:   crons,
+	}, nil
+}
+
+func (p *Plugin) Stop(ctx context.Context) error {
+	p.mu.Lock()
+	bgCancel := p.bgCancel
+	p.bgCancel = nil
+	p.mu.Unlock()
+	if bgCancel != nil {
+		bgCancel()
+	}
+	p.bgWG.Wait()
+
+	p.eventMu.Lock()
+	p.mu.Lock()
+	mgr := p.manager
+	ref := p.refresher
+	st := p.store
+	p.manager = nil
+	p.refresher = nil
+	p.store = nil
+	p.mu.Unlock()
+	p.eventMu.Unlock()
+
+	if mgr != nil {
+		mgr.StopAll()
+	}
+	if ref != nil {
+		flushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_ = ref.CloseWithFlush(flushCtx)
+		cancel()
+	}
+	if st != nil {
+		_ = st.Close()
+	}
+	return nil
+}
+
+// RuntimeStatus 向宿主心跳实时汇报启用状态、侧边栏入口与动态每任务 Cron 计划。
+func (p *Plugin) RuntimeStatus(_ context.Context) (bool, []pluginsdk.SidebarNavItem, []pluginsdk.CronJobSpec) {
+	m := p.Manifest()
+	cfg := p.getConfig()
+
+	crons := make([]pluginsdk.CronJobSpec, 0, len(cfg.Tasks)+1)
+	if cfg.EventSync.OnTransferComplete {
+		crons = append(crons, pluginsdk.CronJobSpec{
+			ID:          cronIDCatchupTransfers,
+			Name:        "整理记录游标补拉",
+			Expr:        "*/15 * * * *",
+			Description: "按 transfer_id 游标补拉遗漏的整理入库记录",
+		})
+	}
+	for _, t := range cfg.Tasks {
+		if !t.Enabled || strings.TrimSpace(t.Schedule) == "" {
+			continue
+		}
+		crons = append(crons, pluginsdk.CronJobSpec{
+			ID:          "task:" + t.ID,
+			Name:        "STRM 同步 · " + t.Name,
+			Expr:        t.Schedule,
+			Description: fmt.Sprintf("[%s] %s -> %s", t.SourceType, t.Src, t.Dst),
+		})
+	}
+	return cfg.Enabled, m.SidebarNav, crons
+}
+
+// OnCron 响应宿主 Cron 调度：大库扫描采用异步单飞触发，避免撞上宿主 10 分钟 Cron 硬超时。
+func (p *Plugin) OnCron(ctx context.Context, jobID string) error {
+	cfg := p.getConfig()
+	if !cfg.Enabled {
+		return nil
+	}
+	if jobID == cronIDCatchupTransfers {
+		p.catchupTransfers(ctx)
+		return nil
+	}
+	if strings.HasPrefix(jobID, "task:") {
+		taskID := strings.TrimPrefix(jobID, "task:")
+		mgr := p.getManager()
+		if mgr == nil {
+			return errors.New("引擎尚未初始化")
+		}
+		_, err := mgr.StartTaskAsync(taskID, core.RunOptions{Trigger: "cron"})
+		if errors.Is(err, core.ErrTaskRunning) {
+			p.log.Log("INFO", "定时任务已在运行中，单飞跳过本次重入", map[string]any{"task_id": taskID})
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// OnEvent 响应宿主订阅的异步事件。
+func (p *Plugin) OnEvent(ctx context.Context, ev pluginsdk.PluginEvent) error {
+	switch ev.Type {
+	case pluginsdk.EventTransferComplete:
+		return p.handleTransferComplete(ctx, ev.Payload)
+	case pluginsdk.EventMediaScraped:
+		return p.handleMediaScraped(ctx, ev.Payload)
+	case pluginsdk.EventDownloadFileDeleted:
+		return p.handleFileDeleted(ctx, ev.Payload)
+	default:
+		return nil
+	}
+}
+
+// OnPluginDataReset 响应管理员重置/清数据卸载前置 Hook，先取消后台补拉并排干所有在途事件与任务，再清空本地 SQLite、游标与密钥。
+func (p *Plugin) OnPluginDataReset(ctx context.Context, req pluginsdk.PluginDataResetRequest) (pluginsdk.PluginDataResetResponse, error) {
+	p.cfgOpMu.Lock()
+	defer p.cfgOpMu.Unlock()
+
+	// 先取消正在运行的异步补拉并等待其彻底退出（不可持有 eventMu 等待，避免死锁）
+	p.mu.Lock()
+	bgCancel := p.bgCancel
+	p.bgCancel = nil
+	p.mu.Unlock()
+	if bgCancel != nil {
+		bgCancel()
+	}
+	p.bgWG.Wait()
+
+	// 获取事件写锁与游标锁，保证重置期间无任何事件/补拉并发写 SQLite 或重设游标
+	p.eventMu.Lock()
+	defer p.eventMu.Unlock()
+	p.transferMu.Lock()
+	defer p.transferMu.Unlock()
+
+	if mgr := p.getManager(); mgr != nil {
+		mgr.StopAll()
+	}
+	if st := p.getStore(); st != nil {
+		if err := st.PurgeAll(ctx); err != nil {
+			return pluginsdk.PluginDataResetResponse{OK: false, Message: err.Error()}, err
+		}
+	}
+	if p.secrets != nil && req.ResetScope == "uninstall_purge" {
+		_ = p.secrets.PurgeAll()
+	}
+	p.mu.Lock()
+	p.lastTransferID = 0
+	p.cursorInitialized = false
+	host := p.host
+	p.mu.Unlock()
+	if host != nil {
+		_ = host.KVDelete(ctx, kvKeyLastTransferID)
+	}
+	p.log.Log("INFO", "已响应宿主数据重置清理插件状态", map[string]any{"scope": req.ResetScope})
+	return pluginsdk.PluginDataResetResponse{
+		OK:      true,
+		Message: "已清空 StrmSync 本地索引与扫描历史",
+	}, nil
+}
+
+// UISchema 提供声明式降级面板（当管理员尚未授予 ui:esm 权限时仍可查看状态与修改基础开关）。
+func (p *Plugin) UISchema(_ context.Context) (*pluginsdk.UISchema, error) {
+	cfg := p.getConfig()
+	return &pluginsdk.UISchema{
+		SchemaVersion: pluginsdk.UISchemaVersion,
+		PluginID:      "StrmSync",
+		Title:         "多源 STRM 同步",
+		RenderMode:    pluginsdk.RenderModeHybrid,
+		ESMEntry:      "ui/dist/index.mjs",
+		Tabs: []pluginsdk.UITab{
+			{
+				ID:    "basic",
+				Label: "基础设置（请授予 ui:esm 权限加载完整可视化面板）",
+				Sections: []pluginsdk.UISection{
+					{
+						ID:    "basic",
+						Title: "基础设置",
+						Kind:  pluginsdk.SectionKindForm,
+						Fields: []pluginsdk.UIFormField{
+							{Key: "enabled", Label: "启用插件", Type: "boolean", Default: cfg.Enabled},
+							{Key: "workers", Label: "全局并发协程数", Type: "number", Default: cfg.Workers},
+						},
+					},
+				},
+			},
+		},
+	}, nil
+}
+
+func (p *Plugin) sendHostNotify(ctx context.Context, title, text string, isError bool) {
+	host := p.getHost()
+	if host == nil {
+		return
+	}
+	mtype := "Plugin"
+	if isError {
+		mtype = "Manual"
+	}
+	_, err := host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
+		MType: mtype,
+		Title: title,
+		Text:  text,
+	})
+	if err != nil {
+		p.log.Log("WARN", "发送宿主通知失败", map[string]any{"title": title, "error": err.Error()})
+	}
+}
+
+func (p *Plugin) getHost() *pluginsdk.HostClient {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.host
+}
+
+func (p *Plugin) getConfig() config.Config {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.cfg.Clone()
+}
+
+func (p *Plugin) getManager() *core.Manager {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.manager
+}
+
+func (p *Plugin) getStore() *store.Store {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.store
+}
+
+func (p *Plugin) getGDriveProvider() *gdrive.Provider {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.gdriveProvider
+}
+
+func (p *Plugin) applyNewConfig(ctx context.Context, next config.Config) error {
+	p.cfgOpMu.Lock()
+	defer p.cfgOpMu.Unlock()
+
+	next.Normalize()
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	// 保存前做宿主原生目录冲突检测（严格 fail-closed：宿主桥缺失或读取宿主目录失败均拒绝保存任务配置）
+	host := p.getHost()
+	if len(next.Tasks) > 0 {
+		if host == nil {
+			return errors.New("宿主能力桥不可用，无法完成 MoviePilot 原生 STRM 目录冲突校验，已拒绝保存任务配置")
+		}
+		dirs, err := host.ListDirectories(ctx)
+		if err != nil {
+			return fmt.Errorf("无法完成 MoviePilot 原生 STRM 目录冲突校验，已拒绝保存任务配置（请确认已授予 storage:read 权限）: %w", err)
+		}
+		if conflicts := CheckHostDirConflicts(next.Tasks, dirs); len(conflicts) > 0 {
+			c := conflicts[0]
+			return fmt.Errorf(
+				"任务 %q 的输出目录 (%s) 与 MoviePilot 原生 STRM 目录 %q (%s) 存在冲突，请更换输出目录",
+				c.TaskName, c.TaskDst, c.NativeDirName, c.NativeStrmPath,
+			)
+		}
+	}
+
+	p.mu.RLock()
+	secrets := p.secrets
+	oldCfg := p.cfg.Clone()
+	mgr := p.manager
+	st := p.store
+	ref := p.refresher
+	gdProv := p.gdriveProvider
+	p.mu.RUnlock()
+
+	// 识别被删除或核心路径/数据源已变更的任务：先阻塞并等待在途任务退出，防止旧任务继续写索引。
+	nextByID := make(map[string]config.TaskConfig, len(next.Tasks))
+	for _, t := range next.Tasks {
+		nextByID[t.ID] = t
+	}
+	var tasksToClean []string
+	for _, oldT := range oldCfg.Tasks {
+		newT, exists := nextByID[oldT.ID]
+		if !exists || oldT.Src != newT.Src || oldT.Dst != newT.Dst || oldT.SourceType != newT.SourceType {
+			tasksToClean = append(tasksToClean, oldT.ID)
+		}
+	}
+	if mgr != nil && len(tasksToClean) > 0 {
+		for _, tid := range tasksToClean {
+			mgr.BlockTask(tid)
+			defer mgr.UnblockTask(tid)
+		}
+		for _, tid := range tasksToClean {
+			if err := mgr.StopTaskAndWait(ctx, tid); err != nil {
+				return fmt.Errorf("等待在途任务 %s 停止失败，配置未生效: %w", tid, err)
+			}
+		}
+	}
+
+	// 准备密钥变更（先读取旧值，用于任何后续失败时精确回滚，绝不在 ConfigSave 失败前破坏本地状态）
+	newSecretInput := strings.TrimSpace(next.GDrive.ClientSecretInput)
+	var prevSecret string
+	if secrets != nil {
+		prevSecret, _ = secrets.LoadGDriveClientSecret()
+	}
+	finalSecret := prevSecret
+	if newSecretInput != "" {
+		finalSecret = newSecretInput
+	}
+	next.GDrive.HasClientSecret = finalSecret != ""
+	next.GDrive.ClientSecretInput = ""
+
+	// 1. 先持久化配置到宿主；若失败，本地密钥与 SQLite 均保持原样零破坏。
+	if host != nil {
+		if err := host.ConfigSave(ctx, next.ToMap()); err != nil {
+			return fmt.Errorf("持久化插件配置到宿主失败: %w", err)
+		}
+	}
+
+	rollbackHost := func() {
+		if host != nil {
+			_ = host.ConfigSave(ctx, oldCfg.ToMap())
+		}
+	}
+	rollbackSecret := func() {
+		if secrets == nil || newSecretInput == "" {
+			return
+		}
+		if prevSecret != "" {
+			_ = secrets.SaveGDriveClientSecret(prevSecret)
+		} else {
+			_ = secrets.DeleteGDriveClientSecret()
+		}
+	}
+
+	// 2. 落盘新 GDrive client_secret；失败时回滚宿主配置。
+	if secrets != nil && newSecretInput != "" {
+		if err := secrets.SaveGDriveClientSecret(newSecretInput); err != nil {
+			rollbackHost()
+			return fmt.Errorf("保存 GDrive 密钥失败: %w", err)
+		}
+	}
+
+	// 3. 在单事务内原子清理被删除/改路径任务的旧索引；失败时 SQLite 事务回滚，并同步回滚密钥与宿主配置。
+	if st != nil && len(tasksToClean) > 0 {
+		cleanFn := func() error {
+			return st.DeleteTasksData(ctx, tasksToClean)
+		}
+		var cleanErr error
+		if mgr != nil {
+			cleanErr = mgr.WithTasksLock(tasksToClean, cleanFn)
+		} else {
+			cleanErr = cleanFn()
+		}
+		if cleanErr != nil {
+			rollbackSecret()
+			rollbackHost()
+			return fmt.Errorf("清理任务旧索引状态失败，配置已回滚: %w", cleanErr)
+		}
+	}
+
+	p.mu.Lock()
+	p.cfg = next.Clone()
+	p.mu.Unlock()
+
+	if mgr != nil {
+		mgr.UpdateConfig(next)
+	}
+	if ref != nil {
+		ref.UpdateConfig(next.MediaRefresh)
+	}
+	if gdProv != nil {
+		gdProv.UpdateConfig(buildGDriveConfig(next.GDrive, finalSecret))
+	}
+	return nil
+}
+
+func buildGDriveConfig(cfg config.GDriveConfig, clientSecret string) gdrive.Config {
+	return gdrive.Config{
+		Enabled:         cfg.Enabled,
+		ClientID:        cfg.ClientID,
+		ClientSecret:    clientSecret,
+		ProxyURL:        cfg.ProxyURL,
+		ParallelWorkers: cfg.ParallelWorkers,
+		TimeoutSec:      cfg.RequestTimeoutSec,
+		MaxRetries:      cfg.MaxRetries,
+		RootMappings:    append([]config.GDriveRootMapping(nil), cfg.RootMappings...),
+	}
+}
