@@ -1271,3 +1271,72 @@ func TestHTTPProxyClearHistory(t *testing.T) {
 		t.Fatalf("清空全部后应为 0 条: total=%d", total)
 	}
 }
+
+func TestSendHostNotifyAlwaysUsesPluginMType(t *testing.T) {
+	dir, err := os.MkdirTemp("", "strmsync-notify-host-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(dir, "host.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		t.Fatal(err)
+	}
+
+	var (
+		mu   sync.Mutex
+		reqs []pluginsdk.NotifyMessageRequest
+	)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/host/v1/notify/send", func(w http.ResponseWriter, r *http.Request) {
+		var req pluginsdk.NotifyMessageRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("解析通知请求失败: %v", err)
+			writeHostJSON(w, http.StatusBadRequest, map[string]any{"success": false})
+			return
+		}
+		mu.Lock()
+		reqs = append(reqs, req)
+		mu.Unlock()
+		writeHostJSON(w, http.StatusOK, map[string]any{"success": true})
+	})
+	mux.HandleFunc("/host/v1/directories", func(w http.ResponseWriter, r *http.Request) {
+		writeHostJSON(w, http.StatusOK, map[string]any{"directories": []any{}})
+	})
+	mux.HandleFunc("/host/v1/transfer/history", func(w http.ResponseWriter, r *http.Request) {
+		writeHostJSON(w, http.StatusOK, map[string]any{"items": []any{}, "last_id": 0, "has_more": false})
+	})
+	mux.HandleFunc("/host/v1/kv/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			writeHostJSON(w, http.StatusOK, map[string]any{"found": false, "value": nil})
+			return
+		}
+		writeHostJSON(w, http.StatusOK, map[string]any{"success": true})
+	})
+	mux.HandleFunc("/host/v1/", func(w http.ResponseWriter, r *http.Request) {
+		writeHostJSON(w, http.StatusOK, map[string]any{"success": true})
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = os.RemoveAll(dir)
+	})
+
+	p := newTestPlugin(t, config.Default(), pluginsdk.NewHostClient(sock, "host-token"))
+	ctx := context.Background()
+	p.sendHostNotify(ctx, "StrmSync · Media-A (success)", "同步完成", false)
+	p.sendHostNotify(ctx, "StrmSync · Media-A (failed)", "授权失效", true)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reqs) != 2 {
+		t.Fatalf("应收到 2 条通知请求，实际 %d", len(reqs))
+	}
+	for i, req := range reqs {
+		if req.MType != "Plugin" {
+			t.Fatalf("第 %d 条通知 MType 应为 Plugin，实际为 %q (title=%q)", i+1, req.MType, req.Title)
+		}
+	}
+}

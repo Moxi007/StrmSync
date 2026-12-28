@@ -393,17 +393,15 @@ func (p *Plugin) UISchema(_ context.Context) (*pluginsdk.UISchema, error) {
 	}, nil
 }
 
-func (p *Plugin) sendHostNotify(ctx context.Context, title, text string, isError bool) {
+func (p *Plugin) sendHostNotify(ctx context.Context, title, text string, _ bool) {
 	host := p.getHost()
 	if host == nil {
 		return
 	}
-	mtype := "Plugin"
-	if isError {
-		mtype = "Manual"
-	}
+	// 无论普通结果还是异常告警均统一使用 "Plugin"，确保宿主按「系统与插件」全局开关
+	// （如「仅管理员」定向私聊）统一路由，不因 "Manual" 绕过开关落回全员/频道广播。
 	_, err := host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
-		MType: mtype,
+		MType: "Plugin",
 		Title: title,
 		Text:  text,
 	})
