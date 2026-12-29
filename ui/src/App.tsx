@@ -64,7 +64,14 @@ export default function App({
       if (modal) {
         modalHeight = Math.min(820, Math.ceil(modal.getBoundingClientRect().height) + 40)
       }
-      const next = Math.max(220, rootHeight, modalHeight)
+      let menuBottom = 0
+      document.querySelectorAll<HTMLElement>('.ss-menu-popover.is-open').forEach((menuEl) => {
+        const rect = menuEl.getBoundingClientRect()
+        if (rect.width > 0 && rect.height > 0) {
+          menuBottom = Math.max(menuBottom, Math.ceil(rect.bottom) + 12)
+        }
+      })
+      const next = Math.max(220, rootHeight, modalHeight, menuBottom)
       bridge.reportHeight?.(next)
     }
     const schedule = () => {
@@ -246,7 +253,10 @@ export default function App({
                   role="tab"
                   aria-selected={tab === item.key}
                   className={`ss-seg-item${tab === item.key ? ' is-active' : ''}`}
-                  onClick={() => setTab(item.key)}
+                  onClick={() => {
+                    setTab(item.key)
+                    setEditingTask(null)
+                  }}
                 >
                   <Icon size={15} />
                   {item.label}
@@ -280,6 +290,7 @@ export default function App({
                 onClick={() => {
                   setHistorySection('settings')
                   setTab('history')
+                  setEditingTask(null)
                 }}
               >
                 前往设置开启
@@ -296,16 +307,27 @@ export default function App({
             </div>
           ) : null
         ) : tab === 'tasks' && overview && config ? (
-          <TasksTab
-            bridge={bridge}
-            overview={overview}
-            config={config}
-            portalTarget={portalTarget}
-            onRefresh={refreshAll}
-            onNewTask={handleNewTask}
-            onEditTask={handleEditTask}
-            onDeleteTask={handleDeleteTask}
-          />
+          editingTask ? (
+            <TaskModal
+              key={editingTask.id || 'new-task'}
+              bridge={bridge}
+              task={editingTask}
+              config={config}
+              onClose={() => setEditingTask(null)}
+              onSave={handleSaveTask}
+            />
+          ) : (
+            <TasksTab
+              bridge={bridge}
+              overview={overview}
+              config={config}
+              portalTarget={portalTarget}
+              onRefresh={refreshAll}
+              onNewTask={handleNewTask}
+              onEditTask={handleEditTask}
+              onDeleteTask={handleDeleteTask}
+            />
+          )
         ) : tab === 'gdrive' && overview && config ? (
           <GDriveTab
             bridge={bridge}
@@ -330,18 +352,6 @@ export default function App({
           />
         ) : null}
       </div>
-
-      {editingTask && config ? (
-        <TaskModal
-          key={editingTask.id || 'new-task'}
-          bridge={bridge}
-          task={editingTask}
-          config={config}
-          portalTarget={portalTarget}
-          onClose={() => setEditingTask(null)}
-          onSave={handleSaveTask}
-        />
-      ) : null}
     </div>
   )
 }

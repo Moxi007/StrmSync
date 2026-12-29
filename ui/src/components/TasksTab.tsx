@@ -1,4 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type SyntheticEvent,
+} from 'react'
 import {
   AlertTriangle,
   ArrowRight,
@@ -159,8 +170,23 @@ function StatusBand({ overview, config, refreshing, onRefresh, onOpenLogs, onNew
   )
 }
 
+const SUPPORTS_POPOVER =
+  typeof HTMLElement !== 'undefined' &&
+  Object.prototype.hasOwnProperty.call(HTMLElement.prototype, 'popover')
+const SUPPORTS_COMMAND =
+  typeof HTMLButtonElement !== 'undefined' && 'commandForElement' in HTMLButtonElement.prototype
+const SUPPORTS_ANCHOR_AREA =
+  SUPPORTS_POPOVER &&
+  typeof CSS !== 'undefined' &&
+  typeof CSS.supports === 'function' &&
+  CSS.supports('position-area', 'block-end') &&
+  CSS.supports('anchor-name', '--a')
+const SUPPORTS_FOCUSGROUP =
+  typeof HTMLElement !== 'undefined' && 'focusGroup' in HTMLElement.prototype
+
 function TaskCard({
   task,
+  bridgeMode,
   busyAction,
   onRun,
   onStop,
@@ -169,6 +195,7 @@ function TaskCard({
   onAskDelete,
 }: {
   task: TaskView
+  bridgeMode: PluginBridge['mode']
   busyAction?: string
   onRun: (task: TaskView, opts: { dry_run?: boolean; rewrite_only?: boolean }, action: string) => void
   onStop: (task: TaskView) => void
@@ -186,31 +213,231 @@ function TaskCard({
   const metadataLabel = isLocal && task.metadata_mode === 'symlink' ? '软链' : '复制'
   const lastStatus = task.last_run ? historyStatusLabel(task.last_run.status) : null
   const [menuOpen, setMenuOpen] = useState(false)
-  const [menuAlignLeft, setMenuAlignLeft] = useState(false)
-  const menuRef = useRef<HTMLDivElement | null>(null)
+  const rawId = useId()
+  const safeId = rawId.replace(/[^a-zA-Z0-9_-]/g, '')
+  const triggerId = `ss-task-menu-trigger-${safeId}`
+  const menuId = `ss-task-menu-${safeId}`
+  const anchorName = `--${menuId}`
+  const wrapRef = useRef<HTMLDivElement | null>(null)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const popoverRef = useRef<HTMLDivElement | null>(null)
+  const menuListRef = useRef<HTMLDivElement | null>(null)
+  const pointerOpenRef = useRef(false)
+  const enterOnOpenRef = useRef(false)
+
+  const getEnabledItems = useCallback((): HTMLButtonElement[] => {
+    const list = menuListRef.current
+    if (!list) return []
+    return Array.from(list.querySelectorAll<HTMLButtonElement>('button')).filter(
+      (btn) => !btn.disabled && btn.getAttribute('aria-disabled') !== 'true',
+    )
+  }, [])
+
+  const focusFirstMenuItem = useCallback(() => {
+    const items = getEnabledItems()
+    items[0]?.focus({ preventScroll: true })
+  }, [getEnabledItems])
+
+  const clearFallbackPosition = useCallback(() => {
+    const el = popoverRef.current
+    if (!el) return
+    el.style.left = ''
+    el.style.top = ''
+  }, [])
+
+  const positionFallbackMenu = useCallback(() => {
+    const triggerEl = triggerRef.current
+    const popoverEl = popoverRef.current
+    if (!triggerEl || !popoverEl) return
+    const triggerRect = triggerEl.getBoundingClientRect()
+    const menuRect = popoverEl.getBoundingClientRect()
+    const vw = document.documentElement.clientWidth || window.innerWidth
+    const vh = document.documentElement.clientHeight || window.innerHeight
+    const gap = 6
+    const pad = 8
+
+    const spaceBelow = vh - triggerRect.bottom - gap - pad
+    const spaceAbove = triggerRect.top - gap - pad
+    let top: number
+    if (menuRect.height <= spaceBelow) {
+      top = triggerRect.bottom + gap
+    } else if (menuRect.height <= spaceAbove) {
+      top = triggerRect.top - gap - menuRect.height
+    } else if (bridgeMode === 'iframe') {
+      top = triggerRect.bottom + gap
+    } else {
+      const preferred =
+        spaceAbove > spaceBelow
+          ? triggerRect.top - gap - menuRect.height
+          : triggerRect.bottom + gap
+      top = Math.min(Math.max(pad, preferred), Math.max(pad, vh - menuRect.height - pad))
+    }
+
+    let left = triggerRect.right - menuRect.width
+    if (left < pad) left = triggerRect.left
+    left = Math.min(Math.max(pad, left), Math.max(pad, vw - menuRect.width - pad))
+
+    popoverEl.style.left = `${Math.round(left)}px`
+    popoverEl.style.top = `${Math.round(top)}px`
+  }, [bridgeMode])
+
+  const closeMenu = useCallback(
+    (restoreFocus = false) => {
+      const popoverEl = popoverRef.current
+      if (SUPPORTS_POPOVER && popoverEl?.matches(':popover-open')) {
+        popoverEl.hidePopover()
+      }
+      setMenuOpen(false)
+      pointerOpenRef.current = false
+      enterOnOpenRef.current = false
+      if (!SUPPORTS_ANCHOR_AREA) clearFallbackPosition()
+      if (restoreFocus && !SUPPORTS_POPOVER) {
+        triggerRef.current?.focus({ preventScroll: true })
+      }
+    },
+    [clearFallbackPosition],
+  )
 
   useEffect(() => {
+    if (busy && menuOpen) closeMenu(false)
+  }, [busy, menuOpen, closeMenu])
+
+  useLayoutEffect(() => {
     if (!menuOpen) return
-    const onPointerDown = (ev: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(ev.target as Node)) {
-        setMenuOpen(false)
+    if (!SUPPORTS_ANCHOR_AREA) {
+      positionFallbackMenu()
+      const onViewportChange = () => positionFallbackMenu()
+      window.addEventListener('resize', onViewportChange)
+      window.addEventListener('scroll', onViewportChange, true)
+      if (!SUPPORTS_POPOVER && enterOnOpenRef.current) {
+        enterOnOpenRef.current = false
+        focusFirstMenuItem()
+      }
+      return () => {
+        window.removeEventListener('resize', onViewportChange)
+        window.removeEventListener('scroll', onViewportChange, true)
+      }
+    }
+    if (!SUPPORTS_POPOVER && enterOnOpenRef.current) {
+      enterOnOpenRef.current = false
+      focusFirstMenuItem()
+    }
+  }, [menuOpen, positionFallbackMenu, focusFirstMenuItem])
+
+  useEffect(() => {
+    if (SUPPORTS_POPOVER || !menuOpen) return
+    const onPointerDown = (ev: PointerEvent) => {
+      const wrapEl = wrapRef.current
+      if (!wrapEl) return
+      const path = typeof ev.composedPath === 'function' ? ev.composedPath() : []
+      if (!path.includes(wrapEl) && !wrapEl.contains(ev.target as Node)) {
+        closeMenu(false)
       }
     }
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') setMenuOpen(false)
+      if (ev.key === 'Escape') {
+        ev.preventDefault()
+        closeMenu(true)
+      }
     }
-    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('pointerdown', onPointerDown)
     window.addEventListener('keydown', onKeyDown)
     return () => {
-      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('pointerdown', onPointerDown)
       window.removeEventListener('keydown', onKeyDown)
     }
-  }, [menuOpen])
+  }, [menuOpen, closeMenu])
+
+  const handlePopoverToggle = useCallback(
+    (ev: SyntheticEvent<HTMLDivElement>) => {
+      const newState = (ev.nativeEvent as ToggleEvent).newState
+      if (newState === 'open') {
+        setMenuOpen(true)
+        if (!SUPPORTS_ANCHOR_AREA) positionFallbackMenu()
+        if (enterOnOpenRef.current) {
+          enterOnOpenRef.current = false
+          pointerOpenRef.current = false
+          focusFirstMenuItem()
+        } else if (pointerOpenRef.current) {
+          pointerOpenRef.current = false
+          triggerRef.current?.focus({ preventScroll: true })
+        }
+      } else {
+        setMenuOpen(false)
+        pointerOpenRef.current = false
+        enterOnOpenRef.current = false
+        if (!SUPPORTS_ANCHOR_AREA) clearFallbackPosition()
+      }
+    },
+    [positionFallbackMenu, focusFirstMenuItem, clearFallbackPosition],
+  )
+
+  const handleTriggerKeyDown = useCallback(
+    (ev: ReactKeyboardEvent<HTMLButtonElement>) => {
+      if (ev.key === 'ArrowDown') {
+        ev.preventDefault()
+        if (menuOpen) {
+          focusFirstMenuItem()
+        } else {
+          enterOnOpenRef.current = true
+          pointerOpenRef.current = false
+          triggerRef.current?.click()
+        }
+      } else if ((ev.key === 'Enter' || ev.key === ' ') && !menuOpen) {
+        enterOnOpenRef.current = true
+        pointerOpenRef.current = false
+      }
+    },
+    [menuOpen, focusFirstMenuItem],
+  )
+
+  const handleMenuKeyDown = useCallback(
+    (ev: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (ev.key === 'Tab') {
+        closeMenu(false)
+        return
+      }
+      if (ev.key === 'Escape' && !SUPPORTS_POPOVER) {
+        ev.preventDefault()
+        closeMenu(true)
+        return
+      }
+      const items = getEnabledItems()
+      if (items.length === 0) return
+      if (ev.key === 'Home') {
+        ev.preventDefault()
+        items[0].focus({ preventScroll: true })
+        return
+      }
+      if (ev.key === 'End') {
+        ev.preventDefault()
+        items[items.length - 1].focus({ preventScroll: true })
+        return
+      }
+      if (!SUPPORTS_FOCUSGROUP && (ev.key === 'ArrowDown' || ev.key === 'ArrowUp')) {
+        ev.preventDefault()
+        const root = menuListRef.current?.getRootNode() as Document | ShadowRoot | undefined
+        const activeEl = root?.activeElement
+        const current = activeEl instanceof HTMLButtonElement ? items.indexOf(activeEl) : -1
+        const delta = ev.key === 'ArrowUp' ? -1 : 1
+        const nextIdx = current < 0 ? (delta > 0 ? 0 : items.length - 1) : (current + delta + items.length) % items.length
+        items[nextIdx].focus({ preventScroll: true })
+      }
+    },
+    [closeMenu, getEnabledItems],
+  )
 
   const triggerMenuAction = (fn: () => void) => {
-    setMenuOpen(false)
+    closeMenu(false)
     fn()
   }
+
+  const triggerInvokerProps: Record<string, unknown> = SUPPORTS_COMMAND
+    ? { commandfor: menuId, command: 'toggle-popover' }
+    : SUPPORTS_POPOVER
+      ? { popoverTarget: menuId }
+      : { onClick: () => setMenuOpen((prev) => !prev) }
+  const menuItemRoleProps = SUPPORTS_FOCUSGROUP ? {} : { role: 'menuitem' as const }
 
   return (
     <article className={`ss-task${disabled ? ' is-disabled' : ''}`}>
@@ -269,24 +496,23 @@ function TaskCard({
             <Pencil size={13} />
             编辑
           </button>
-          <div className="ss-menu-wrap" ref={menuRef}>
+          <div className="ss-menu-wrap" ref={wrapRef}>
             <button
+              ref={triggerRef}
+              id={triggerId}
               type="button"
               className="ss-btn ss-btn--outline ss-btn--sm"
               aria-haspopup="menu"
               aria-expanded={menuOpen}
               aria-label={`任务 ${task.name || '未命名任务'} 更多操作`}
               disabled={busy}
-              onClick={() => {
-                setMenuOpen((prev) => {
-                  const next = !prev
-                  if (next && menuRef.current) {
-                    const rect = menuRef.current.getBoundingClientRect()
-                    setMenuAlignLeft(rect.right < 192)
-                  }
-                  return next
-                })
+              style={SUPPORTS_ANCHOR_AREA ? ({ anchorName } as CSSProperties) : undefined}
+              onPointerDown={() => {
+                pointerOpenRef.current = true
+                enterOnOpenRef.current = false
               }}
+              onKeyDown={handleTriggerKeyDown}
+              {...triggerInvokerProps}
             >
               {busyAction && busyAction !== 'run' && busyAction !== 'stop' ? (
                 <Loader2 size={13} className="ss-spin" />
@@ -295,11 +521,25 @@ function TaskCard({
               )}
               更多
             </button>
-            {menuOpen ? (
-              <div className={`ss-menu${menuAlignLeft ? ' ss-menu--left' : ''}`} role="menu">
+            <div
+              ref={popoverRef}
+              id={menuId}
+              className={`ss-menu-popover${menuOpen ? ' is-open' : ''}${SUPPORTS_POPOVER ? '' : ' is-fallback'}`}
+              style={SUPPORTS_ANCHOR_AREA ? ({ positionAnchor: anchorName } as CSSProperties) : undefined}
+              {...(SUPPORTS_POPOVER ? { popover: 'auto' as const } : {})}
+              onToggle={SUPPORTS_POPOVER ? handlePopoverToggle : undefined}
+            >
+              <div
+                ref={menuListRef}
+                className="ss-menu"
+                aria-labelledby={triggerId}
+                {...({ focusgroup: 'menu nomemory' } as Record<string, unknown>)}
+                {...(!SUPPORTS_FOCUSGROUP ? { role: 'menu' } : {})}
+                onKeyDown={handleMenuKeyDown}
+              >
                 <button
                   type="button"
-                  role="menuitem"
+                  {...menuItemRoleProps}
                   className="ss-menu-item"
                   disabled={busy}
                   onClick={() => triggerMenuAction(() => onRun(task, { dry_run: true }, 'dry'))}
@@ -309,7 +549,7 @@ function TaskCard({
                 </button>
                 <button
                   type="button"
-                  role="menuitem"
+                  {...menuItemRoleProps}
                   className="ss-menu-item"
                   disabled={busy}
                   onClick={() => triggerMenuAction(() => onRun(task, { rewrite_only: true }, 'rewrite'))}
@@ -320,7 +560,7 @@ function TaskCard({
                 {isGDrive ? (
                   <button
                     type="button"
-                    role="menuitem"
+                    {...menuItemRoleProps}
                     className="ss-menu-item"
                     disabled={busy}
                     onClick={() => triggerMenuAction(() => onResetToken(task))}
@@ -329,10 +569,10 @@ function TaskCard({
                     <span>重置增量游标</span>
                   </button>
                 ) : null}
-                <div className="ss-menu-sep" role="separator" />
+                <hr aria-hidden="true" className="ss-menu-sep" />
                 <button
                   type="button"
-                  role="menuitem"
+                  {...menuItemRoleProps}
                   className="ss-menu-item ss-menu-item--danger"
                   disabled={busy || running}
                   onClick={() => triggerMenuAction(() => onAskDelete(task))}
@@ -341,7 +581,7 @@ function TaskCard({
                   <span>{running ? '删除（请先停止任务）' : '删除任务'}</span>
                 </button>
               </div>
-            ) : null}
+            </div>
           </div>
         </div>
       </div>
@@ -618,6 +858,7 @@ export default function TasksTab({
             <TaskCard
               key={task.id || task.name}
               task={task}
+              bridgeMode={bridge.mode}
               busyAction={busyMap[task.id]}
               onRun={(t, opts, action) => void handleRun(t, opts, action)}
               onStop={(t) => void handleStop(t)}

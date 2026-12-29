@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   CheckCircle2,
   Loader2,
@@ -25,13 +26,12 @@ import {
   parseList,
   sourceTypeLabel,
 } from '../utils'
-import { Field, Modal, SettingRow, Switch } from './ui'
+import { Field, SettingRow, Switch } from './ui'
 
 interface TaskModalProps {
   bridge: PluginBridge
   task: TaskConfig
   config: Config
-  portalTarget?: HTMLElement | null
   onClose: () => void
   onSave: (task: TaskConfig) => Promise<void>
 }
@@ -55,7 +55,6 @@ export default function TaskModal({
   bridge,
   task,
   config,
-  portalTarget,
   onClose,
   onSave,
 }: TaskModalProps) {
@@ -323,27 +322,52 @@ export default function TaskModal({
     )
   }
 
+  const title = isNew ? '新增同步任务' : `编辑任务 · ${base.name || '未命名'}`
+
   return (
-    <Modal
-      title={isNew ? '新增同步任务' : `编辑任务 · ${base.name || '未命名'}`}
-      onClose={saving ? () => {} : onClose}
-      portalTarget={portalTarget}
-      maxWidth={820}
-      footer={
-        <>
-          <div className="ss-modal-foot-error">{formError || (saving ? '正在保存配置…' : '')}</div>
-          <div className="ss-actions">
-            <button type="button" className="ss-btn ss-btn--secondary" onClick={onClose} disabled={saving}>
-              取消
-            </button>
-            <button type="button" className="ss-btn ss-btn--primary" onClick={() => void handleSave()} disabled={saving}>
-              {saving ? <Loader2 size={14} className="ss-spin" /> : null}
-              {isNew ? '创建任务' : '保存任务'}
-            </button>
-          </div>
-        </>
-      }
-    >
+    <section className="ss-surface ss-editor" aria-label={title}>
+      <div className="ss-editor-head">
+        <div className="ss-editor-title-row">
+          <button
+            type="button"
+            className="ss-btn ss-btn--ghost ss-btn--sm"
+            onClick={onClose}
+            disabled={saving}
+          >
+            <ArrowLeft size={14} />
+            返回列表
+          </button>
+          <h2 className="ss-editor-title">{title}</h2>
+        </div>
+        <div className="ss-actions">
+          <button
+            type="button"
+            className="ss-btn ss-btn--secondary ss-btn--sm"
+            onClick={onClose}
+            disabled={saving}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            className="ss-btn ss-btn--primary ss-btn--sm"
+            onClick={() => void handleSave()}
+            disabled={saving}
+          >
+            {saving ? <Loader2 size={14} className="ss-spin" /> : null}
+            {isNew ? '创建任务' : '保存任务'}
+          </button>
+        </div>
+      </div>
+
+      {formError ? (
+        <div className="ss-note ss-note--err" role="alert">
+          <AlertTriangle size={16} className="ss-note-icon" />
+          <div className="ss-note-body">{formError}</div>
+        </div>
+      ) : null}
+
+      <div className="ss-editor-body">
       <section className="ss-form-section">
         <h4 className="ss-form-section-title">基础</h4>
         <div className="ss-grid-2">
@@ -821,6 +845,20 @@ export default function TaskModal({
           </Field>
         </div>
       </section>
-    </Modal>
+      </div>
+
+      <div className="ss-editor-foot">
+        <div className="ss-modal-foot-error">{formError || (saving ? '正在保存配置…' : '')}</div>
+        <div className="ss-actions">
+          <button type="button" className="ss-btn ss-btn--secondary" onClick={onClose} disabled={saving}>
+            取消
+          </button>
+          <button type="button" className="ss-btn ss-btn--primary" onClick={() => void handleSave()} disabled={saving}>
+            {saving ? <Loader2 size={14} className="ss-spin" /> : null}
+            {isNew ? '创建任务' : '保存任务'}
+          </button>
+        </div>
+      </div>
+    </section>
   )
 }
