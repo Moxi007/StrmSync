@@ -41,23 +41,33 @@ type recordedReq struct {
 	Form   url.Values
 }
 
+type injectedFileError struct {
+	Status     int
+	Reason     string
+	RetryAfter string
+	Remaining  int // >0：前 Remaining 次失败后成功；0：始终失败
+}
+
 type testDriveBackend struct {
-	mu            sync.Mutex
-	served        bool
-	drives        []SharedDrive
-	drivePageSize int
-	children      map[string][]driveFile
-	nodes         map[string]driveFile
-	filePages     map[string]int
-	failParents   map[string]int
-	changes       map[string]changesListResponse
-	changeErrors  map[string]int
-	startToken    string
-	delay         time.Duration
-	requests      []recordedReq
-	inflight      int32
-	maxInflight   int32
-	oauthHandler  func(w http.ResponseWriter, r *http.Request) bool
+	mu               sync.Mutex
+	served           bool
+	drives           []SharedDrive
+	drivePageSize    int
+	children         map[string][]driveFile
+	nodes            map[string]driveFile
+	filePages        map[string]int
+	failParents      map[string]int
+	fileErrors       map[string]*injectedFileError
+	fileGetHits      map[string]int
+	incompleteSearch bool
+	changes          map[string]changesListResponse
+	changeErrors     map[string]int
+	startToken       string
+	delay            time.Duration
+	requests         []recordedReq
+	inflight         int32
+	maxInflight      int32
+	oauthHandler     func(w http.ResponseWriter, r *http.Request) bool
 }
 
 func newDriveBackend() *testDriveBackend {
@@ -66,6 +76,8 @@ func newDriveBackend() *testDriveBackend {
 		nodes:        make(map[string]driveFile),
 		filePages:    make(map[string]int),
 		failParents:  make(map[string]int),
+		fileErrors:   make(map[string]*injectedFileError),
+		fileGetHits:  make(map[string]int),
 		changes:      make(map[string]changesListResponse),
 		changeErrors: make(map[string]int),
 		startToken:   "start-token-1",
@@ -174,7 +186,9 @@ func (b *testDriveBackend) handleDrives(w http.ResponseWriter, r *http.Request) 
 
 var (
 	resolverQueryRe = regexp.MustCompile(`^name = '((?:\\.|[^'])*)' and mimeType = '([^']*)' and trashed = false and '((?:\\.|[^'])*)' in parents$`)
-	listQueryRe     = regexp.MustCompile(`^'((?:\\.|[^'])*)' in parents and trashed = false$`)
+	listQueryRe     = regexp.MustCompile(`^'((?:\\.|[^'])*)' in parents(?: and mimeType != 'application/vnd\.google-apps\.folder')? and trashed = false$`)
+	orListQueryRe   = regexp.MustCompile(`^\((.+)\)(?: and mimeType != 'application/vnd\.google-apps\.folder')? and trashed = false$`)
+	parentClauseRe  = regexp.MustCompile(`'((?:\\.|[^'])*)' in parents`)
 )
 
 func unescapeDriveQuery(s string) string {
@@ -218,12 +232,80 @@ func (b *testDriveBackend) handleFilesList(w http.ResponseWriter, r *http.Reques
 		writeJSONResp(w, http.StatusOK, map[string]any{"files": files})
 		return
 	}
-	m := listQueryRe.FindStringSubmatch(q)
-	if m == nil {
+
+	// 支持 Shared Drive 扁平目录/文件查询
+	flatFoldersQ := fmt.Sprintf("mimeType = '%s' and trashed = false", folderMimeType)
+	flatFilesQ := fmt.Sprintf("mimeType != '%s' and trashed = false", folderMimeType)
+	if q == flatFoldersQ || q == flatFilesQ {
+		wantFolders := q == flatFoldersQ
+		b.mu.Lock()
+		delay := b.delay
+		incomplete := b.incompleteSearch
+		b.mu.Unlock()
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		b.mu.Lock()
+		var items []driveFile
+		seen := make(map[string]bool)
+		addItem := func(f driveFile) {
+			if f.ID == "" || f.Trashed || seen[f.ID] {
+				return
+			}
+			isFolder := f.MimeType == folderMimeType
+			if isFolder != wantFolders {
+				return
+			}
+			seen[f.ID] = true
+			items = append(items, f)
+		}
+		for _, n := range b.nodes {
+			addItem(n)
+		}
+		for parentID, chList := range b.children {
+			for _, ch := range chList {
+				if len(ch.Parents) == 0 {
+					ch.Parents = []string{parentID}
+				}
+				addItem(ch)
+			}
+		}
+		b.mu.Unlock()
+		sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
+		const pageSize = 1000
+		offset := 0
+		if pt := r.URL.Query().Get("pageToken"); pt != "" {
+			offset, _ = strconv.Atoi(pt)
+		}
+		end := offset + pageSize
+		if end > len(items) {
+			end = len(items)
+		}
+		resp := filesListResponse{IncompleteSearch: incomplete}
+		if offset < len(items) {
+			resp.Files = items[offset:end]
+		}
+		if end < len(items) {
+			resp.NextPageToken = strconv.Itoa(end)
+		}
+		writeJSONResp(w, http.StatusOK, resp)
+		return
+	}
+
+	var parents []string
+	if m := listQueryRe.FindStringSubmatch(q); m != nil {
+		parents = []string{unescapeDriveQuery(m[1])}
+	} else if om := orListQueryRe.FindStringSubmatch(q); om != nil {
+		matches := parentClauseRe.FindAllStringSubmatch(om[1], -1)
+		for _, pm := range matches {
+			parents = append(parents, unescapeDriveQuery(pm[1]))
+		}
+	}
+	if len(parents) == 0 {
 		writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": 400, "message": "unsupported q: " + q}})
 		return
 	}
-	parent := unescapeDriveQuery(m[1])
+
 	cur := atomic.AddInt32(&b.inflight, 1)
 	for {
 		prev := atomic.LoadInt32(&b.maxInflight)
@@ -239,17 +321,29 @@ func (b *testDriveBackend) handleFilesList(w http.ResponseWriter, r *http.Reques
 		time.Sleep(delay)
 	}
 	b.mu.Lock()
-	if status := b.failParents[parent]; status != 0 {
-		b.mu.Unlock()
-		writeJSONResp(w, status, map[string]any{"error": map[string]any{"code": status, "message": "folder list boom"}})
-		return
+	var items []driveFile
+	pageSize := 1000
+	filesOnly := strings.Contains(q, fmt.Sprintf("mimeType != '%s'", folderMimeType))
+	for _, parent := range parents {
+		if status := b.failParents[parent]; status != 0 {
+			b.mu.Unlock()
+			writeJSONResp(w, status, map[string]any{"error": map[string]any{"code": status, "message": "folder list boom"}})
+			return
+		}
+		for _, ch := range b.children[parent] {
+			if filesOnly && ch.MimeType == folderMimeType {
+				continue
+			}
+			if len(ch.Parents) == 0 {
+				ch.Parents = []string{parent}
+			}
+			items = append(items, ch)
+		}
+		if ps := b.filePages[parent]; ps > 0 && ps < pageSize {
+			pageSize = ps
+		}
 	}
-	items := append([]driveFile(nil), b.children[parent]...)
-	pageSize := b.filePages[parent]
 	b.mu.Unlock()
-	if pageSize <= 0 {
-		pageSize = 1000
-	}
 	offset := 0
 	if pt := r.URL.Query().Get("pageToken"); pt != "" {
 		offset, _ = strconv.Atoi(pt)
@@ -271,6 +365,29 @@ func (b *testDriveBackend) handleFilesList(w http.ResponseWriter, r *http.Reques
 func (b *testDriveBackend) handleFileGetOrMedia(w http.ResponseWriter, r *http.Request, id string) {
 	if r.URL.Query().Get("alt") == "media" {
 		writeJSONResp(w, http.StatusNotFound, map[string]any{"error": map[string]any{"code": 404, "message": "no media configured"}})
+		return
+	}
+	b.mu.Lock()
+	spec := b.fileErrors[id]
+	fail := false
+	status, reason, retryAfter := 0, "", ""
+	if spec != nil {
+		b.fileGetHits[id]++
+		if spec.Remaining == 0 || b.fileGetHits[id] <= spec.Remaining {
+			fail = true
+			status, reason, retryAfter = spec.Status, spec.Reason, spec.RetryAfter
+		}
+	}
+	b.mu.Unlock()
+	if fail {
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
+		writeJSONResp(w, status, map[string]any{"error": map[string]any{
+			"code":    status,
+			"message": "injected " + reason,
+			"errors":  []map[string]any{{"reason": reason}},
+		}})
 		return
 	}
 	b.mu.Lock()
@@ -717,6 +834,7 @@ func TestFullScanConcurrentMappingAndFiltering(t *testing.T) {
 		URLPrefix:          "https://cdn.example.com/strm",
 		Extensions:         []string{".mkv", ".mp4"},
 		ExcludeKeywords:    []string{"extras"},
+		SyncMetadata:       true,
 		MetadataExtensions: []string{".nfo", ".srt"},
 		GDriveScanMode:     config.GDriveScanModeAuto,
 	}
@@ -888,6 +1006,7 @@ func TestIncrementalChangesAddModifyDeleteMove(t *testing.T) {
 		Mode:               config.ModeURL,
 		URLPrefix:          "https://cdn.example.com/strm",
 		Extensions:         []string{".mkv"},
+		SyncMetadata:       true,
 		MetadataExtensions: []string{".nfo", ".srt"},
 		GDriveScanMode:     config.GDriveScanModeAuto,
 	}
@@ -1535,4 +1654,1290 @@ func TestServiceAccountJWTMintAndParseGoogleCredentialsJSON(t *testing.T) {
 	if len(drives) != 2 || drives[1].Name != "SharedTeam" || tokenHits != 1 {
 		t.Fatalf("SA 拉取共享硬盘结果异常: drives=%+v tokenHits=%d", drives, tokenHits)
 	}
+}
+
+func TestSharedDriveFlatScanQuarantineShortcutAndOverlay(t *testing.T) {
+	ctx := context.Background()
+	b := newDriveBackend()
+	b.drives = []SharedDrive{{ID: "d1", Name: "Team A"}}
+	b.nodes["f-movies"] = driveFile{ID: "f-movies", Name: "Movies", MimeType: folderMimeType, Parents: []string{"d1"}}
+	b.children["f-movies"] = []driveFile{
+		{ID: "file-v", Name: "movie.mkv", MimeType: "video/x-matroska", Size: "500", ModifiedTime: "2024-01-02T03:04:05Z", Parents: []string{"f-movies"}},
+		{ID: "file-short", Name: "short.mkv", MimeType: shortcutMimeType, Parents: []string{"f-movies"}, ShortcutDetails: &shortcutDetails{TargetID: "target-id"}},
+	}
+	// late.mkv 的父目录 f-newdir 初始不在扁平目录列表中，必须进入 quarantine 并由扫后 Changes overlay 补齐目录后产出
+	b.children["f-newdir"] = []driveFile{
+		{ID: "file-q", Name: "late.mkv", MimeType: "video/x-matroska", Size: "700", ModifiedTime: "2024-02-03T04:05:06Z", Parents: []string{"f-newdir"}},
+	}
+	b.startToken = "tok-flat-start"
+	b.incompleteSearch = true
+	b.changes["tok-flat-start"] = changesListResponse{
+		NewStartPageToken: "tok-flat-end",
+		Changes: []changeItem{{
+			FileID: "f-newdir",
+			File:   &driveFile{ID: "f-newdir", Name: "NewDir", MimeType: folderMimeType, Parents: []string{"d1"}},
+		}},
+	}
+	startBackendServer(t, b)
+
+	task := &config.TaskConfig{
+		ID: "task-flat", Name: "FlatShared", Enabled: true, SourceType: config.SourceTypeGDrive,
+		Src: "/mount/team", Dst: filepath.Join(t.TempDir(), "strm"), Mode: config.ModeURL,
+		URLPrefix:  "https://cdn.example.com/strm",
+		Extensions: []string{".mkv"}, MetadataExtensions: []string{".nfo"},
+		GDriveScanMode: config.GDriveScanModeAuto,
+	}
+	cfg := Config{
+		Enabled: true, ClientID: "cid", ClientSecret: "sec", ParallelWorkers: 3, TimeoutSec: 5, MaxRetries: 0,
+		RootMappings: []config.GDriveRootMapping{{
+			ID: "r1", LocalPath: "/mount/team", DriveName: "Team A", FolderPath: "/",
+		}},
+	}
+	p := newTestProvider(t, cfg, openTestStore(t))
+
+	entries := map[string]source.Entry{}
+	summary, err := p.Scan(ctx, task, func(e source.Entry) error {
+		if _, dup := entries[e.RelPath]; dup {
+			t.Errorf("重复产出条目: %s", e.RelPath)
+		}
+		entries[e.RelPath] = e
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Shared Drive 扁平扫描失败: %v", err)
+	}
+	if !summary.FullScan || summary.ScanMode != "full" || summary.DriveID != "d1" || summary.FolderID != "d1" {
+		t.Fatalf("扁平扫描 summary 基础字段错误: %+v", summary)
+	}
+	if summary.NextChangeToken != "tok-flat-end" {
+		t.Fatalf("overlay 结束后游标应推进至 tok-flat-end，实际 %q", summary.NextChangeToken)
+	}
+	if summary.ListErrors < 1 {
+		t.Fatalf("incompleteSearch=true 必须计入 ListErrors: %+v", summary)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("应产出 movie.mkv（扁平）与 NewDir/late.mkv（overlay 补齐 quarantine），实际 %+v", entries)
+	}
+	movie, ok := entries["Movies/movie.mkv"]
+	if !ok || movie.FileID != "file-v" || movie.Size != 500 || movie.SrcPath != "/mount/team/Movies/movie.mkv" {
+		t.Fatalf("Movies/movie.mkv 条目错误: ok=%v entry=%+v", ok, movie)
+	}
+	late, ok := entries["NewDir/late.mkv"]
+	if !ok || late.FileID != "file-q" || late.Size != 700 || late.SrcPath != "/mount/team/NewDir/late.mkv" {
+		t.Fatalf("overlay 补齐 quarantine 条目错误: ok=%v entry=%+v", ok, late)
+	}
+	if _, exists := entries["Movies/short.mkv"]; exists {
+		t.Fatal("Shortcut 条目必须跳过")
+	}
+	if _, exists := entries["short.mkv"]; exists {
+		t.Fatal("Shortcut 条目必须跳过")
+	}
+
+	reqs := b.snapshotRequests()
+	filesReqs := requestsByPath(reqs, "/drive/v3/files")
+	if len(filesReqs) != 2 {
+		t.Fatalf("共享盘根目录应仅发 2 次 /files 扁平查询（目录+文件），实际 %d: %+v", len(filesReqs), filesReqs)
+	}
+	for _, r := range filesReqs {
+		if strings.Contains(r.Query.Get("q"), "in parents") {
+			t.Fatalf("Shared Drive 根目录不应走逐目录 BFS 查询: %s", r.Query.Get("q"))
+		}
+	}
+	flatFolders := countReq(filesReqs, func(r recordedReq) bool {
+		return r.Query.Get("q") == fmt.Sprintf("mimeType = '%s' and trashed = false", folderMimeType)
+	})
+	flatFiles := countReq(filesReqs, func(r recordedReq) bool {
+		return r.Query.Get("q") == fmt.Sprintf("mimeType != '%s' and trashed = false", folderMimeType)
+	})
+	if flatFolders != 1 || flatFiles != 1 {
+		t.Fatalf("应分别发出 1 次扁平目录与 1 次扁平文件查询: folders=%d files=%d", flatFolders, flatFiles)
+	}
+}
+
+func TestMyDriveDynamicORBatchAndSplitFallbackAndMultiParentCanonical(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("dynamic OR batch and split fallback", func(t *testing.T) {
+		b := newDriveBackend()
+		b.nodes["f-root"] = driveFile{ID: "f-root", Name: "Root", MimeType: folderMimeType, Parents: []string{"root"}}
+		var rootChildren []driveFile
+		for i := range 25 {
+			id := fmt.Sprintf("dir-%02d", i)
+			rootChildren = append(rootChildren, driveFile{
+				ID: id, Name: fmt.Sprintf("Dir%02d", i), MimeType: folderMimeType, Parents: []string{"f-root"},
+			})
+		}
+		b.children["f-root"] = rootChildren
+		b.children["dir-00"] = []driveFile{
+			{ID: "file-ok", Name: "ok.mkv", MimeType: "video/x-matroska", Size: "123", ModifiedTime: "2024-01-01T00:00:00Z", Parents: []string{"dir-00"}},
+		}
+		b.children["dir-07"] = []driveFile{
+			{ID: "file-lost", Name: "lost.mkv", MimeType: "video/x-matroska", Size: "456", ModifiedTime: "2024-01-01T00:00:00Z", Parents: []string{"dir-07"}},
+		}
+		b.startToken = "tok-my-full"
+		startBackendServer(t, b)
+
+		task := &config.TaskConfig{
+			ID: "task-or", Name: "MyDriveOR", Enabled: true, SourceType: config.SourceTypeGDrive,
+			Src: "/mount/my", Dst: filepath.Join(t.TempDir(), "strm"), Mode: config.ModeLocal,
+			Extensions: []string{".mkv"}, MetadataExtensions: []string{".nfo"},
+			GDriveScanMode: config.GDriveScanModeFull,
+		}
+		cfg := Config{
+			Enabled: true, ClientID: "cid", ClientSecret: "sec", ParallelWorkers: 4, TimeoutSec: 5, MaxRetries: 0,
+			RootMappings: []config.GDriveRootMapping{{
+				ID: "r1", LocalPath: "/mount/my", DriveName: "My Drive", FolderPath: "/Root",
+			}},
+		}
+		p := newTestProvider(t, cfg, openTestStore(t))
+
+		isFolderList := func(r recordedReq) bool {
+			if r.Path != "/drive/v3/files" {
+				return false
+			}
+			q := r.Query.Get("q")
+			return strings.Contains(q, "in parents") && !strings.HasPrefix(q, "name = ")
+		}
+		isORList := func(r recordedReq) bool {
+			return isFolderList(r) && strings.Contains(r.Query.Get("q"), " or ")
+		}
+		isSingleDirList := func(r recordedReq) bool {
+			return isFolderList(r) && strings.HasPrefix(r.Query.Get("q"), "'dir-")
+		}
+
+		// 阶段 1：无故障，25 个目录应由动态 OR 批量合并查询
+		entries := map[string]bool{}
+		summary, err := p.Scan(ctx, task, func(e source.Entry) error {
+			entries[e.RelPath] = true
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("My Drive 全量扫描失败: %v", err)
+		}
+		if summary.ListErrors != 0 || summary.ScannedEntries != 2 {
+			t.Fatalf("无故障扫描结果异常: %+v entries=%v", summary, entries)
+		}
+		if !entries["Dir00/ok.mkv"] || !entries["Dir07/lost.mkv"] {
+			t.Fatalf("25 个目录中的文件应全部产出: %v", entries)
+		}
+		reqs1 := b.snapshotRequests()
+		phase1Folders := countReq(reqs1, isFolderList)
+		phase1OR := countReq(reqs1, isORList)
+		phase1Single := countReq(reqs1, isSingleDirList)
+		if phase1OR != 1 {
+			t.Fatalf("25 个目录应合并为 1 次动态 OR 批量查询，实际 %d（总目录查询 %d）", phase1OR, phase1Folders)
+		}
+		if phase1Folders != 2 || phase1Single != 0 {
+			t.Fatalf("动态 OR 批量应显著降低 /files 请求次数: 总目录查询=%d（期望 root+OR=2），单目录查询=%d", phase1Folders, phase1Single)
+		}
+
+		// 阶段 2：注入 dir-07 返回 500，批量失败后应自动拆单重试并隔离坏目录
+		b.mu.Lock()
+		b.failParents["dir-07"] = http.StatusInternalServerError
+		b.mu.Unlock()
+		before := len(b.snapshotRequests())
+		entries2 := map[string]bool{}
+		summary, err = p.Scan(ctx, task, func(e source.Entry) error {
+			entries2[e.RelPath] = true
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("含单个坏目录的扫描不应整体失败: %v", err)
+		}
+		if summary.ListErrors != 1 {
+			t.Fatalf("单个目录返回 500 应恰好计入 ListErrors=1，实际 %+v", summary)
+		}
+		if !entries2["Dir00/ok.mkv"] {
+			t.Fatalf("批量失败拆单后健康兄弟目录应恢复产出: %v", entries2)
+		}
+		if entries2["Dir07/lost.mkv"] {
+			t.Fatalf("失败目录的文件不应产出: %v", entries2)
+		}
+		reqs2 := b.snapshotRequests()[before:]
+		if countReq(reqs2, isORList) != 1 {
+			t.Fatalf("失败前应先尝试 1 次 OR 批量查询，实际 %d", countReq(reqs2, isORList))
+		}
+		if got := countReq(reqs2, isSingleDirList); got != 25 {
+			t.Fatalf("批量失败后应拆分为 25 次单目录重试，实际 %d", got)
+		}
+	})
+
+	t.Run("multi parent canonical NFC path", func(t *testing.T) {
+		b := newDriveBackend()
+		b.nodes["f-root"] = driveFile{ID: "f-root", Name: "Root", MimeType: folderMimeType, Parents: []string{"root"}}
+		rootChildren := []driveFile{
+			{ID: "dir-nfd", Name: "e\u0301z", MimeType: folderMimeType, Parents: []string{"f-root"}},
+			{ID: "dir-nfc", Name: "\u00e9a", MimeType: folderMimeType, Parents: []string{"f-root"}},
+		}
+		for i := range 14 {
+			rootChildren = append(rootChildren, driveFile{
+				ID: fmt.Sprintf("dir-fill-%02d", i), Name: fmt.Sprintf("Fill%02d", i),
+				MimeType: folderMimeType, Parents: []string{"f-root"},
+			})
+		}
+		b.children["f-root"] = rootChildren
+		b.children["dir-nfd"] = []driveFile{{
+			ID: "file-multi", Name: "movie.mkv", MimeType: "video/x-matroska", Size: "100",
+			ModifiedTime: "2024-03-04T05:06:07Z", Parents: []string{"dir-nfd", "dir-nfc"},
+		}}
+		b.startToken = "tok-my-multi"
+		startBackendServer(t, b)
+
+		task := &config.TaskConfig{
+			ID: "task-multi", Name: "MyDriveMulti", Enabled: true, SourceType: config.SourceTypeGDrive,
+			Src: "/mount/my", Dst: filepath.Join(t.TempDir(), "strm"), Mode: config.ModeLocal,
+			Extensions: []string{".mkv"}, MetadataExtensions: []string{".nfo"},
+			GDriveScanMode: config.GDriveScanModeFull,
+		}
+		cfg := Config{
+			Enabled: true, ClientID: "cid", ClientSecret: "sec", ParallelWorkers: 4, TimeoutSec: 5, MaxRetries: 0,
+			RootMappings: []config.GDriveRootMapping{{
+				ID: "r1", LocalPath: "/mount/my", DriveName: "My Drive", FolderPath: "/Root",
+			}},
+		}
+		p := newTestProvider(t, cfg, openTestStore(t))
+
+		scanRelPaths := func() []string {
+			t.Helper()
+			var rels []string
+			summary, err := p.Scan(ctx, task, func(e source.Entry) error {
+				rels = append(rels, e.RelPath)
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("多父文件扫描失败: %v", err)
+			}
+			if summary.ListErrors != 0 {
+				t.Fatalf("多父文件扫描不应有列举错误: %+v", summary)
+			}
+			return rels
+		}
+
+		const wantRel = "\u00e9a/movie.mkv" // NFC 规范化后字典序最小（NFD 原串 "e\u0301z" 会错误地排在前面）
+		for round := 1; round <= 2; round++ {
+			rels := scanRelPaths()
+			if len(rels) != 1 || rels[0] != wantRel {
+				t.Fatalf("第 %d 轮多父文件应稳定选取 NFC 规范化后字典序最小路径 %q，实际 %v", round, wantRel, rels)
+			}
+			if strings.Contains(rels[0], "\u0301") {
+				t.Fatalf("产出路径应已 NFC 规范化，不得含组合字符: %q", rels[0])
+			}
+		}
+	})
+}
+
+func TestIncrementalPermission403DoesNotFalseDeleteAndRateLimit403Retries(t *testing.T) {
+	ctx := context.Background()
+	b := newDriveBackend()
+	b.drives = []SharedDrive{{ID: "d1", Name: "Team A"}}
+	b.nodes["f-root"] = driveFile{ID: "f-root", Name: "Root", MimeType: folderMimeType, Parents: []string{"d1"}}
+	b.nodes["f-rate-parent"] = driveFile{ID: "f-rate-parent", Name: "RateFolder", MimeType: folderMimeType, Parents: []string{"f-root"}}
+	b.fileErrors["f-forbidden"] = &injectedFileError{Status: http.StatusForbidden, Reason: "permissionDenied"}
+	b.fileErrors["f-rate-parent"] = &injectedFileError{Status: http.StatusForbidden, Reason: "rateLimitExceeded", RetryAfter: "1", Remaining: 1}
+	b.changes["tok-1"] = changesListResponse{
+		NewStartPageToken: "tok-final",
+		Changes: []changeItem{
+			{FileID: "file-perm", File: &driveFile{ID: "file-perm", Name: "perm.mkv", Size: "100", ModifiedTime: "2024-01-01T00:00:00Z", Parents: []string{"f-forbidden"}}},
+			{FileID: "file-rate", File: &driveFile{ID: "file-rate", Name: "rate.mkv", Size: "200", ModifiedTime: "2024-01-01T00:00:00Z", Parents: []string{"f-rate-parent"}}},
+		},
+	}
+	startBackendServer(t, b)
+
+	st := openTestStore(t)
+	const taskID = "task-403"
+	const srcRoot = "/mount/team/root"
+	task := &config.TaskConfig{
+		ID: taskID, Name: "Inc403", Enabled: true, SourceType: config.SourceTypeGDrive,
+		Src: srcRoot, Dst: filepath.Join(t.TempDir(), "strm"), Mode: config.ModeLocal,
+		Extensions: []string{".mkv"}, MetadataExtensions: []string{".nfo"},
+		GDriveScanMode: config.GDriveScanModeAuto,
+	}
+	if err := st.SaveGDriveState(ctx, store.GDriveState{
+		TaskID: taskID, DriveID: "d1", FolderID: "f-root", ChangeToken: "tok-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 预置 file-perm 的本地索引：若 getFolder 把 403 静默当作「移出子树」，会错误产出 KindDelete
+	if err := st.BatchUpsertFiles(ctx, []store.FileRecord{{
+		TaskID: taskID, SrcPath: srcRoot + "/Old/perm.mkv", StrmPath: "/dst/Old/perm.strm",
+		FileID: "file-perm", LastSeen: time.Now().Unix(),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	p := newTestProvider(t, Config{
+		Enabled: true, ClientID: "cid", ClientSecret: "sec", ParallelWorkers: 2, TimeoutSec: 5, MaxRetries: 3,
+		RootMappings: []config.GDriveRootMapping{{
+			ID: "r1", LocalPath: srcRoot, DriveName: "Team A", FolderPath: "/Root",
+		}},
+	}, st)
+
+	var entries []source.Entry
+	summary, err := p.Scan(ctx, task, func(e source.Entry) error {
+		entries = append(entries, e)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("增量扫描不应因单条 403 失败整体报错: %v", err)
+	}
+	if summary.ListErrors != 1 {
+		t.Fatalf("403 permissionDenied 必须计入 ListErrors=1，实际 %+v", summary)
+	}
+	for _, e := range entries {
+		if e.Kind == source.KindDelete {
+			t.Fatalf("403 permissionDenied 绝不可发出虚假 KindDelete: %+v", e)
+		}
+	}
+	if len(entries) != 1 || entries[0].Kind != source.KindUpsert || entries[0].RelPath != "RateFolder/rate.mkv" || entries[0].FileID != "file-rate" {
+		t.Fatalf("限流重试恢复后应仅产出 rate.mkv 的 Upsert，实际 %+v", entries)
+	}
+	if summary.NextChangeToken != "tok-final" {
+		t.Fatalf("增量游标应推进至 tok-final: %+v", summary)
+	}
+	b.mu.Lock()
+	forbiddenHits := b.fileGetHits["f-forbidden"]
+	rateHits := b.fileGetHits["f-rate-parent"]
+	b.mu.Unlock()
+	if forbiddenHits != 1 {
+		t.Fatalf("403 permissionDenied 应按 MaxRetries 也不重试，实际命中 %d 次", forbiddenHits)
+	}
+	if rateHits != 2 {
+		t.Fatalf("403 rateLimitExceeded（带 Retry-After）应重试 1 次后成功，实际命中 %d 次", rateHits)
+	}
+}
+
+func TestIncrementalPreloadsGDriveFoldersAndOverflowFallsBackToFull(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("preload avoids files get for known unchanged parent", func(t *testing.T) {
+		b := newDriveBackend()
+		b.drives = []SharedDrive{{ID: "d1", Name: "Team A"}}
+		b.nodes["f-root"] = driveFile{ID: "f-root", Name: "Root", MimeType: folderMimeType, Parents: []string{"d1"}}
+		b.changes["tok-1"] = changesListResponse{
+			NewStartPageToken: "tok-final",
+			Changes: []changeItem{{
+				FileID: "file-k",
+				File:   &driveFile{ID: "file-k", Name: "ep.mkv", Size: "10", ModifiedTime: "2024-01-01T00:00:00Z", Parents: []string{"f-parent"}},
+			}},
+		}
+		startBackendServer(t, b)
+
+		st := openTestStore(t)
+		const taskID = "task-preload"
+		const srcRoot = "/mount/team/root"
+		if err := st.SaveGDriveState(ctx, store.GDriveState{
+			TaskID: taskID, DriveID: "d1", FolderID: "f-root", ChangeToken: "tok-1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.ReplaceGDriveFolders(ctx, taskID, map[string]string{"f-parent": "Known/Sub"}); err != nil {
+			t.Fatal(err)
+		}
+		task := &config.TaskConfig{
+			ID: taskID, Name: "Preload", Enabled: true, SourceType: config.SourceTypeGDrive,
+			Src: srcRoot, Dst: filepath.Join(t.TempDir(), "strm"), Mode: config.ModeLocal,
+			Extensions: []string{".mkv"}, MetadataExtensions: []string{".nfo"},
+			GDriveScanMode: config.GDriveScanModeAuto,
+		}
+		p := pForTest(t, st)
+
+		var entries []source.Entry
+		summary, err := p.Scan(ctx, task, func(e source.Entry) error {
+			entries = append(entries, e)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("预加载增量扫描失败: %v", err)
+		}
+		if summary.ListErrors != 0 || summary.FullScan {
+			t.Fatalf("应走无错增量扫描: %+v", summary)
+		}
+		if len(entries) != 1 || entries[0].RelPath != "Known/Sub/ep.mkv" || entries[0].FileID != "file-k" {
+			t.Fatalf("已知父目录映射应解析出 Known/Sub/ep.mkv，实际 %+v", entries)
+		}
+		reqs := b.snapshotRequests()
+		if hits := countReq(reqs, func(r recordedReq) bool { return r.Path == "/drive/v3/files/f-parent" }); hits != 0 {
+			t.Fatalf("已预加载且未变动的父目录不得触发 GET /files/{parent}，实际 %d 次", hits)
+		}
+		if hits := countReq(reqs, func(r recordedReq) bool {
+			return strings.HasPrefix(r.Path, "/drive/v3/files/")
+		}); hits != 0 {
+			t.Fatalf("不应发出任何 files.get 请求，实际 %d 次", hits)
+		}
+	})
+
+	t.Run("overflow pages falls back to full scan", func(t *testing.T) {
+		b := newDriveBackend()
+		b.drives = []SharedDrive{{ID: "d1", Name: "Team A"}}
+		b.nodes["f-root"] = driveFile{ID: "f-root", Name: "Root", MimeType: folderMimeType, Parents: []string{"d1"}}
+		b.children["f-root"] = []driveFile{
+			{ID: "file-v", Name: "v.mkv", MimeType: "video/x-matroska", Size: "100", ModifiedTime: "2024-01-01T00:00:00Z", Parents: []string{"f-root"}},
+		}
+		b.startToken = "full-start-token"
+		for i := range maxIncrementalPages {
+			b.changes[fmt.Sprintf("tok-%d", i)] = changesListResponse{
+				NextPageToken: fmt.Sprintf("tok-%d", i+1),
+			}
+		}
+		startBackendServer(t, b)
+
+		st := openTestStore(t)
+		const taskID = "task-overflow"
+		const srcRoot = "/mount/team/root"
+		if err := st.SaveGDriveState(ctx, store.GDriveState{
+			TaskID: taskID, DriveID: "d1", FolderID: "f-root", ChangeToken: "tok-0",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		task := &config.TaskConfig{
+			ID: taskID, Name: "Overflow", Enabled: true, SourceType: config.SourceTypeGDrive,
+			Src: srcRoot, Dst: filepath.Join(t.TempDir(), "strm"), Mode: config.ModeLocal,
+			Extensions: []string{".mkv"}, MetadataExtensions: []string{".nfo"},
+			GDriveScanMode: config.GDriveScanModeAuto,
+		}
+		p := pForTest(t, st)
+
+		var entries []source.Entry
+		summary, err := p.Scan(ctx, task, func(e source.Entry) error {
+			entries = append(entries, e)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("超页增量应自动回退全量扫描，实际失败: %v", err)
+		}
+		if !summary.FullScan || summary.ScanMode != "full" {
+			t.Fatalf("超过 maxIncrementalPages=%d 应回退快速全量: %+v", maxIncrementalPages, summary)
+		}
+		if summary.NextChangeToken != "full-start-token" {
+			t.Fatalf("回退全量后游标应来自 full 起始 token，实际 %q", summary.NextChangeToken)
+		}
+		if summary.ListErrors != 0 || len(entries) != 1 || entries[0].RelPath != "v.mkv" {
+			t.Fatalf("回退全量应产出完整扫描结果: summary=%+v entries=%+v", summary, entries)
+		}
+		reqs := b.snapshotRequests()
+		if got := countReq(reqs, func(r recordedReq) bool { return r.Path == "/drive/v3/changes" }); got != maxIncrementalPages {
+			t.Fatalf("溢出前应读取 maxIncrementalPages=%d 页 changes，实际 %d", maxIncrementalPages, got)
+		}
+	})
+}
+
+func TestSharedDriveOverlayTypeChangeDeletesOldStrmAndDetectsCollision(t *testing.T) {
+	ctx := context.Background()
+	b := newDriveBackend()
+	b.drives = []SharedDrive{{ID: "d1", Name: "Team A"}}
+	b.nodes["d1"] = driveFile{ID: "d1", Name: "Team A", MimeType: folderMimeType}
+	b.children["d1"] = []driveFile{
+		{ID: "f-to-shortcut", Name: "a.mkv", MimeType: "video/x-matroska", Size: "100", ModifiedTime: "2024-01-01T00:00:00Z", Parents: []string{"d1"}},
+		{ID: "f-to-txt", Name: "b.mkv", MimeType: "video/x-matroska", Size: "100", ModifiedTime: "2024-01-01T00:00:00Z", Parents: []string{"d1"}},
+		{ID: "f-to-unsafe", Name: "c.mkv", MimeType: "video/x-matroska", Size: "100", ModifiedTime: "2024-01-01T00:00:00Z", Parents: []string{"d1"}},
+		{ID: "f-keep", Name: "Keep.mkv", MimeType: "video/x-matroska", Size: "100", ModifiedTime: "2024-01-01T00:00:00Z", Parents: []string{"d1"}},
+	}
+	b.startToken = "tok-start"
+	b.changes["tok-start"] = changesListResponse{
+		NewStartPageToken: "tok-end",
+		Changes: []changeItem{
+			{FileID: "f-to-shortcut", File: &driveFile{
+				ID: "f-to-shortcut", Name: "a.mkv", MimeType: shortcutMimeType, Parents: []string{"d1"},
+				ShortcutDetails: &shortcutDetails{TargetID: "target-1", TargetMimeType: "video/x-matroska"},
+			}},
+			{FileID: "f-to-txt", File: &driveFile{
+				ID: "f-to-txt", Name: "b.txt", MimeType: "text/plain", Size: "10", Parents: []string{"d1"},
+			}},
+			{FileID: "f-to-unsafe", File: &driveFile{
+				ID: "f-to-unsafe", Name: "bad/name.mkv", MimeType: "video/x-matroska", Size: "100", Parents: []string{"d1"},
+			}},
+			// 新文件在 overlay 窗口中尝试碰撞已有 Keep.mkv（大小写不同）
+			{FileID: "f-collide", File: &driveFile{
+				ID: "f-collide", Name: "keep.mkv", MimeType: "video/x-matroska", Size: "200", ModifiedTime: "2024-01-02T00:00:00Z", Parents: []string{"d1"},
+			}},
+		},
+	}
+	startBackendServer(t, b)
+
+	st := openTestStore(t)
+	const srcRoot = "/mount/team"
+	task := &config.TaskConfig{
+		ID: "t-overlay-del", Name: "OverlayDel", Enabled: true, SourceType: config.SourceTypeGDrive,
+		Src: srcRoot, Dst: filepath.Join(t.TempDir(), "strm"), Mode: config.ModeLocal,
+		Extensions: []string{".mkv"}, MetadataExtensions: []string{".nfo"},
+		GDriveScanMode: config.GDriveScanModeFull,
+	}
+	p := newTestProvider(t, Config{
+		Enabled: true, ClientID: "cid", ClientSecret: "sec", ParallelWorkers: 2, TimeoutSec: 5,
+		RootMappings: []config.GDriveRootMapping{{ID: "r1", LocalPath: srcRoot, DriveName: "Team A", FolderPath: "/"}},
+	}, st)
+
+	var deletes []string
+	var upserts []string
+	summary, err := p.Scan(ctx, task, func(e source.Entry) error {
+		if e.Kind == source.KindDelete {
+			deletes = append(deletes, e.SrcPath)
+		} else {
+			upserts = append(upserts, e.RelPath)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Overlay 全量扫描失败: %v", err)
+	}
+	wantDel := map[string]bool{
+		srcRoot + "/a.mkv": true,
+		srcRoot + "/b.mkv": true,
+		srcRoot + "/c.mkv": true,
+	}
+	gotDel := map[string]bool{}
+	for _, d := range deletes {
+		gotDel[d] = true
+	}
+	if len(gotDel) != len(wantDel) {
+		t.Fatalf("类型/非法名/扩展名变化应发出旧路径 KindDelete: got=%v want=%v", deletes, wantDel)
+	}
+	for k := range wantDel {
+		if !gotDel[k] {
+			t.Fatalf("缺少 KindDelete %s (actual=%v)", k, deletes)
+		}
+	}
+	if summary.ListErrors != 1 {
+		t.Fatalf("overlay 大小写路径碰撞应计入 ListErrors=1，实际 %d", summary.ListErrors)
+	}
+	for _, u := range upserts {
+		if u == "keep.mkv" {
+			t.Fatalf("碰撞的 keep.mkv 不得覆盖已有 Keep.mkv: upserts=%v", upserts)
+		}
+	}
+}
+
+func TestIncrementalMultiParentIntermediateFolderFollowsAllParents(t *testing.T) {
+	ctx := context.Background()
+	b := newDriveBackend()
+	b.nodes["f-root"] = driveFile{ID: "f-root", Name: "Root", MimeType: folderMimeType, Parents: []string{"root"}}
+	b.children["root"] = []driveFile{b.nodes["f-root"]}
+	b.nodes["f-outside"] = driveFile{ID: "f-outside", Name: "Outside", MimeType: folderMimeType, Parents: []string{"other-root"}}
+	b.nodes["f-excl"] = driveFile{ID: "f-excl", Name: "SampleDir", MimeType: folderMimeType, Parents: []string{"f-root"}}
+	b.nodes["f-valid"] = driveFile{ID: "f-valid", Name: "Movies", MimeType: folderMimeType, Parents: []string{"f-root"}}
+	// 中间文件夹 f-mid 拥有 3 个父目录：[根外, 命中排除词, 根内合法目录]（特意把根外放第 0 位、排除放第 1 位、合法放最后）
+	b.nodes["f-mid"] = driveFile{ID: "f-mid", Name: "Show", MimeType: folderMimeType, Parents: []string{"f-outside", "f-excl", "f-valid"}}
+	b.changes["tok-1"] = changesListResponse{
+		NewStartPageToken: "tok-2",
+		Changes: []changeItem{
+			{FileID: "file-ep", File: &driveFile{
+				ID: "file-ep", Name: "ep01.mkv", MimeType: "video/x-matroska",
+				Size: "500", ModifiedTime: "2024-05-01T00:00:00Z", Parents: []string{"f-mid"},
+			}},
+		},
+	}
+	startBackendServer(t, b)
+
+	st := openTestStore(t)
+	const taskID = "t-mp-incr"
+	const srcRoot = "/mount/mydrive/root"
+	if err := st.SaveGDriveState(ctx, store.GDriveState{
+		TaskID: taskID, DriveID: "", FolderID: "f-root", ChangeToken: "tok-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	task := &config.TaskConfig{
+		ID: taskID, Name: "MultiParentIncr", Enabled: true, SourceType: config.SourceTypeGDrive,
+		Src: srcRoot, Dst: filepath.Join(t.TempDir(), "strm"), Mode: config.ModeLocal,
+		Extensions: []string{".mkv"}, MetadataExtensions: []string{".nfo"},
+		ExcludeKeywords: []string{"sample"}, GDriveScanMode: config.GDriveScanModeAuto,
+	}
+	p := newTestProvider(t, Config{
+		Enabled: true, ClientID: "cid", ClientSecret: "sec", ParallelWorkers: 2, TimeoutSec: 5,
+		RootMappings: []config.GDriveRootMapping{{ID: "r1", LocalPath: srcRoot, DriveName: "", FolderPath: "/Root"}},
+	}, st)
+
+	var entries []source.Entry
+	summary, err := p.Scan(ctx, task, func(e source.Entry) error {
+		entries = append(entries, e)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("多父中间目录增量扫描失败: %v", err)
+	}
+	if summary.ListErrors != 0 || summary.FullScan {
+		t.Fatalf("应无错完成增量扫描: %+v", summary)
+	}
+	if len(entries) != 1 || entries[0].Kind != source.KindUpsert || entries[0].RelPath != "Movies/Show/ep01.mkv" {
+		t.Fatalf("应沿合法父链 Movies/Show/ep01.mkv 产出 Upsert 而非误判移出子树: %+v", entries)
+	}
+}
+
+func TestRound2GDriveRegressionFixes(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("B3_folder_rename_subtree_error_emits_no_old_deletes", func(t *testing.T) {
+		b := newDriveBackend()
+		b.drives = []SharedDrive{{ID: "d1", Name: "Team A"}}
+		b.nodes["f-root"] = driveFile{ID: "f-root", Name: "Root", MimeType: folderMimeType, Parents: []string{"d1"}}
+		b.nodes["f-dir"] = driveFile{ID: "f-dir", Name: "NewDir", MimeType: folderMimeType, Parents: []string{"f-root"}}
+		b.failParents["f-dir"] = http.StatusInternalServerError
+		b.changes["tok-1"] = changesListResponse{
+			NewStartPageToken: "tok-2",
+			Changes: []changeItem{
+				{FileID: "f-dir", File: &driveFile{ID: "f-dir", Name: "NewDir", MimeType: folderMimeType, Parents: []string{"f-root"}}},
+			},
+		}
+		startBackendServer(t, b)
+
+		st := openTestStore(t)
+		const taskID = "t-b3"
+		const srcRoot = "/mount/team/root"
+		if err := st.SaveGDriveState(ctx, store.GDriveState{TaskID: taskID, DriveID: "d1", FolderID: "f-root", ChangeToken: "tok-1"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.ReplaceGDriveFolders(ctx, taskID, map[string]string{"f-dir": "OldDir"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.BatchUpsertFiles(ctx, []store.FileRecord{
+			{TaskID: taskID, SrcPath: srcRoot + "/OldDir/ep01.mkv", StrmPath: "/dst/OldDir/ep01.strm", FileID: "fid-1"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		task := &config.TaskConfig{
+			ID: taskID, Name: "B3", Enabled: true, SourceType: config.SourceTypeGDrive,
+			Src: srcRoot, Dst: filepath.Join(t.TempDir(), "strm"), Mode: config.ModeLocal,
+			Extensions: []string{".mkv"}, GDriveScanMode: config.GDriveScanModeAuto,
+		}
+		var deletes int
+		sum, err := pForTest(t, st).Scan(ctx, task, func(e source.Entry) error {
+			if e.Kind == source.KindDelete {
+				deletes++
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum.ListErrors == 0 {
+			t.Fatalf("子树 500 必须计入 ListErrors: %+v", sum)
+		}
+		if deletes != 0 {
+			t.Fatalf("新子树枚举失败时绝不可发出旧子树删除，实际 deletes=%d", deletes)
+		}
+	})
+
+	t.Run("H4_flat_overlay_folder_rename_recomputes_emitted_descendants", func(t *testing.T) {
+		b := newDriveBackend()
+		b.drives = []SharedDrive{{ID: "d1", Name: "Team A"}}
+		b.nodes["d1"] = driveFile{ID: "d1", Name: "Team A", MimeType: folderMimeType}
+		b.nodes["f-dir"] = driveFile{ID: "f-dir", Name: "OldDir", MimeType: folderMimeType, Parents: []string{"d1"}}
+		b.children["d1"] = []driveFile{b.nodes["f-dir"]}
+		b.children["f-dir"] = []driveFile{
+			{ID: "fid-ep", Name: "ep01.mkv", MimeType: "video/x-matroska", Size: "100", ModifiedTime: "2024-01-01T00:00:00Z", Parents: []string{"f-dir"}},
+		}
+		b.startToken = "tok-start"
+		// 窗口期仅发生文件夹改名事件（不含子文件事件）
+		b.changes["tok-start"] = changesListResponse{
+			NewStartPageToken: "tok-end",
+			Changes: []changeItem{
+				{FileID: "f-dir", File: &driveFile{ID: "f-dir", Name: "NewDir", MimeType: folderMimeType, Parents: []string{"d1"}}},
+			},
+		}
+		startBackendServer(t, b)
+
+		st := openTestStore(t)
+		const srcRoot = "/mount/team"
+		task := &config.TaskConfig{
+			ID: "t-h4", Name: "H4", Enabled: true, SourceType: config.SourceTypeGDrive,
+			Src: srcRoot, Dst: filepath.Join(t.TempDir(), "strm"), Mode: config.ModeLocal,
+			Extensions: []string{".mkv"}, GDriveScanMode: config.GDriveScanModeFull,
+		}
+		p := newTestProvider(t, Config{
+			Enabled: true, ClientID: "cid", ClientSecret: "sec", ParallelWorkers: 2, TimeoutSec: 5,
+			RootMappings: []config.GDriveRootMapping{{ID: "r1", LocalPath: srcRoot, DriveName: "Team A", FolderPath: "/"}},
+		}, st)
+
+		var deletes, upserts []string
+		sum, err := p.Scan(ctx, task, func(e source.Entry) error {
+			if e.Kind == source.KindDelete {
+				deletes = append(deletes, e.SrcPath)
+			} else {
+				upserts = append(upserts, e.RelPath)
+			}
+			return nil
+		})
+		if err != nil || sum.ListErrors != 0 {
+			t.Fatalf("H4 扫描失败: sum=%+v err=%v", sum, err)
+		}
+		if len(deletes) != 1 || deletes[0] != srcRoot+"/OldDir/ep01.mkv" {
+			t.Fatalf("文件夹改名 overlay 应删除旧后代路径 OldDir/ep01.mkv，实际 deletes=%v", deletes)
+		}
+		foundNew := false
+		for _, u := range upserts {
+			if u == "NewDir/ep01.mkv" {
+				foundNew = true
+			}
+		}
+		if !foundNew {
+			t.Fatalf("文件夹改名 overlay 应补发新后代路径 NewDir/ep01.mkv，实际 upserts=%v", upserts)
+		}
+	})
+
+	t.Run("H6_cross_ext_target_strm_collision_sets_list_errors", func(t *testing.T) {
+		b := newDriveBackend()
+		b.drives = []SharedDrive{{ID: "d1", Name: "Team A"}}
+		b.nodes["d1"] = driveFile{ID: "d1", Name: "Team A", MimeType: folderMimeType}
+		b.children["d1"] = []driveFile{
+			{ID: "f-mkv", Name: "Movie.mkv", MimeType: "video/x-matroska", Size: "100", Parents: []string{"d1"}},
+			{ID: "f-mp4", Name: "Movie.mp4", MimeType: "video/mp4", Size: "200", Parents: []string{"d1"}},
+		}
+		b.startToken = "tok-1"
+		b.changes["tok-1"] = changesListResponse{NewStartPageToken: "tok-1"}
+		startBackendServer(t, b)
+
+		st := openTestStore(t)
+		task := &config.TaskConfig{
+			ID: "t-h6", Name: "H6", Enabled: true, SourceType: config.SourceTypeGDrive,
+			Src: "/mount/team", Dst: filepath.Join(t.TempDir(), "strm"), Mode: config.ModeLocal,
+			Extensions: []string{".mkv", ".mp4"}, GDriveScanMode: config.GDriveScanModeFull,
+		}
+		p := newTestProvider(t, Config{
+			Enabled: true, ClientID: "cid", ClientSecret: "sec", ParallelWorkers: 2, TimeoutSec: 5,
+			RootMappings: []config.GDriveRootMapping{{ID: "r1", LocalPath: "/mount/team", DriveName: "Team A", FolderPath: "/"}},
+		}, st)
+		var emitted []string
+		sum, err := p.Scan(ctx, task, func(e source.Entry) error { emitted = append(emitted, e.RelPath); return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum.DuplicateCollisions != 1 || sum.ListErrors != 0 || len(emitted) != 1 {
+			t.Fatalf("Movie.mkv 与 Movie.mp4 共享 Movie.strm 应计入 DuplicateCollisions=1、仅产出一个且不阻断游标(ListErrors=0)，sum=%+v emitted=%v", sum, emitted)
+		}
+	})
+
+	t.Run("M1_multi_parent_partial_403_fails_closed", func(t *testing.T) {
+		b := newDriveBackend()
+		b.nodes["f-root"] = driveFile{ID: "f-root", Name: "Root", MimeType: folderMimeType, Parents: []string{"root"}}
+		b.children["root"] = []driveFile{b.nodes["f-root"]}
+		b.nodes["f-ok"] = driveFile{ID: "f-ok", Name: "Movies", MimeType: folderMimeType, Parents: []string{"f-root"}}
+		b.fileErrors["f-403"] = &injectedFileError{Status: http.StatusForbidden, Reason: "permissionDenied"}
+		b.changes["tok-1"] = changesListResponse{
+			NewStartPageToken: "tok-2",
+			Changes: []changeItem{
+				{FileID: "fid-1", File: &driveFile{
+					ID: "fid-1", Name: "ep.mkv", MimeType: "video/x-matroska", Size: "100",
+					Parents: []string{"f-403", "f-ok"},
+				}},
+			},
+		}
+		startBackendServer(t, b)
+
+		st := openTestStore(t)
+		if err := st.SaveGDriveState(ctx, store.GDriveState{TaskID: "t-m1", FolderID: "f-root", ChangeToken: "tok-1"}); err != nil {
+			t.Fatal(err)
+		}
+		task := &config.TaskConfig{
+			ID: "t-m1", Name: "M1", Enabled: true, SourceType: config.SourceTypeGDrive,
+			Src: "/mount/my/root", Dst: filepath.Join(t.TempDir(), "strm"), Mode: config.ModeLocal,
+			Extensions: []string{".mkv"}, GDriveScanMode: config.GDriveScanModeAuto,
+		}
+		p := newTestProvider(t, Config{
+			Enabled: true, ClientID: "cid", ClientSecret: "sec", ParallelWorkers: 2, TimeoutSec: 5,
+			RootMappings: []config.GDriveRootMapping{{ID: "r1", LocalPath: "/mount/my/root", DriveName: "", FolderPath: "/Root"}},
+		}, st)
+		sum, err := p.Scan(ctx, task, func(source.Entry) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum.ListErrors != 1 {
+			t.Fatalf("多父含 403 分支必须 fail-closed 计入 ListErrors=1，实际 %+v", sum)
+		}
+	})
+
+	t.Run("M2_bfs_multi_parent_smaller_path_revokes_larger_path", func(t *testing.T) {
+		b := newDriveBackend()
+		b.nodes["f-root"] = driveFile{ID: "f-root", Name: "Root", MimeType: folderMimeType, Parents: []string{"root"}}
+		b.children["root"] = []driveFile{b.nodes["f-root"]}
+		b.nodes["f-z"] = driveFile{ID: "f-z", Name: "Z", MimeType: folderMimeType, Parents: []string{"f-root"}}
+		b.nodes["f-a"] = driveFile{ID: "f-a", Name: "A", MimeType: folderMimeType, Parents: []string{"f-root"}}
+		b.nodes["f-a-sub"] = driveFile{ID: "f-a-sub", Name: "Sub", MimeType: folderMimeType, Parents: []string{"f-a"}}
+		b.children["f-root"] = []driveFile{b.nodes["f-z"], b.nodes["f-a"]}
+		// f-z 浅一层先被扫到 -> 先产出 Z/movie.mkv；f-a-sub 深一层后被扫到 -> 产出 A/Sub/movie.mkv 并撤销 Z/movie.mkv
+		sharedFile := driveFile{ID: "fid-shared", Name: "movie.mkv", MimeType: "video/x-matroska", Size: "100", Parents: []string{"f-z", "f-a-sub"}}
+		b.children["f-z"] = []driveFile{sharedFile}
+		b.children["f-a"] = []driveFile{b.nodes["f-a-sub"]}
+		b.children["f-a-sub"] = []driveFile{sharedFile}
+		b.startToken = "tok-bfs"
+		startBackendServer(t, b)
+
+		st := openTestStore(t)
+		const srcRoot = "/mount/my/root"
+		task := &config.TaskConfig{
+			ID: "t-m2", Name: "M2", Enabled: true, SourceType: config.SourceTypeGDrive,
+			Src: srcRoot, Dst: filepath.Join(t.TempDir(), "strm"), Mode: config.ModeLocal,
+			Extensions: []string{".mkv"}, GDriveScanMode: config.GDriveScanModeFull,
+		}
+		p := newTestProvider(t, Config{
+			Enabled: true, ClientID: "cid", ClientSecret: "sec", ParallelWorkers: 1, TimeoutSec: 5,
+			RootMappings: []config.GDriveRootMapping{{ID: "r1", LocalPath: srcRoot, DriveName: "", FolderPath: "/Root"}},
+		}, st)
+		active := map[string]bool{}
+		sum, err := p.Scan(ctx, task, func(e source.Entry) error {
+			if e.Kind == source.KindDelete {
+				delete(active, e.SrcPath)
+			} else {
+				active[e.SrcPath] = true
+			}
+			return nil
+		})
+		if err != nil || sum.ListErrors != 0 {
+			t.Fatalf("M2 BFS 失败: sum=%+v err=%v", sum, err)
+		}
+		if len(active) != 1 || !active[srcRoot+"/A/Sub/movie.mkv"] {
+			t.Fatalf("BFS 多父文件应仅保留字典序最小规范路径 A/Sub/movie.mkv，实际 active=%v", active)
+		}
+	})
+
+	t.Run("B2_duplicate_named_folders_blocked_in_flat_and_incremental", func(t *testing.T) {
+		// 1) 全量扁平扫描中同级同名文件夹必须触发碰撞 ListErrors，禁止双目录静默共用路径
+		b := newDriveBackend()
+		b.drives = []SharedDrive{{ID: "d1", Name: "Team A"}}
+		b.nodes["d1"] = driveFile{ID: "d1", Name: "Team A", MimeType: folderMimeType}
+		b.nodes["f-a"] = driveFile{ID: "f-a", Name: "Show", MimeType: folderMimeType, Parents: []string{"d1"}}
+		b.nodes["f-b"] = driveFile{ID: "f-b", Name: "Show", MimeType: folderMimeType, Parents: []string{"d1"}}
+		b.children["d1"] = []driveFile{b.nodes["f-a"], b.nodes["f-b"]}
+		b.children["f-a"] = []driveFile{{ID: "file-a", Name: "a.mkv", MimeType: "video/x-matroska", Size: "100", Parents: []string{"f-a"}}}
+		b.children["f-b"] = []driveFile{{ID: "file-b", Name: "b.mkv", MimeType: "video/x-matroska", Size: "100", Parents: []string{"f-b"}}}
+		b.startToken = "tok-dup"
+		b.changes["tok-dup"] = changesListResponse{NewStartPageToken: "tok-dup"}
+		startBackendServer(t, b)
+
+		st := openTestStore(t)
+		p := newTestProvider(t, Config{
+			Enabled: true, ClientID: "cid", ClientSecret: "sec", ParallelWorkers: 2, TimeoutSec: 5,
+			RootMappings: []config.GDriveRootMapping{{ID: "r1", LocalPath: "/mount/team", DriveName: "Team A", FolderPath: "/"}},
+		}, st)
+		task := &config.TaskConfig{
+			ID: "t-b2-flat", Name: "B2Flat", Enabled: true, SourceType: config.SourceTypeGDrive,
+			Src: "/mount/team", Dst: filepath.Join(t.TempDir(), "strm"), Mode: config.ModeLocal,
+			Extensions: []string{".mkv"}, GDriveScanMode: config.GDriveScanModeFull,
+		}
+		sum, err := p.Scan(ctx, task, func(source.Entry) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum.ListErrors == 0 {
+			t.Fatalf("同级同名文件夹 f-a/f-b 必须触发 ListErrors 阻断游标与 GC: %+v", sum)
+		}
+
+		// 2) 增量扫描遇到存量歧义同名文件夹时，删除 f-a 必须中止前缀删除，保护兄弟目录 f-b
+		b2 := newDriveBackend()
+		b2.drives = []SharedDrive{{ID: "d1", Name: "Team A"}}
+		b2.nodes["f-root"] = driveFile{ID: "f-root", Name: "Root", MimeType: folderMimeType, Parents: []string{"d1"}}
+		b2.changes["tok-1"] = changesListResponse{
+			NewStartPageToken: "tok-2",
+			Changes:           []changeItem{{FileID: "f-a", Removed: true}},
+		}
+		startBackendServer(t, b2)
+
+		st2 := openTestStore(t)
+		const tid = "t-b2-incr"
+		const srcRoot = "/mount/team/root"
+		if err := st2.SaveGDriveState(ctx, store.GDriveState{TaskID: tid, DriveID: "d1", FolderID: "f-root", ChangeToken: "tok-1"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st2.ReplaceGDriveFolders(ctx, tid, map[string]string{"f-a": "Show", "f-b": "Show"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st2.BatchUpsertFiles(ctx, []store.FileRecord{
+			{TaskID: tid, SrcPath: srcRoot + "/Show/a.mkv", StrmPath: "/dst/Show/a.strm", FileID: "file-a"},
+			{TaskID: tid, SrcPath: srcRoot + "/Show/b.mkv", StrmPath: "/dst/Show/b.strm", FileID: "file-b"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var deletes int
+		sum2, err := pForTest(t, st2).Scan(ctx, &config.TaskConfig{
+			ID: tid, Name: "B2Incr", Enabled: true, SourceType: config.SourceTypeGDrive,
+			Src: srcRoot, Dst: filepath.Join(t.TempDir(), "strm"), Mode: config.ModeLocal,
+			Extensions: []string{".mkv"}, GDriveScanMode: config.GDriveScanModeAuto,
+		}, func(e source.Entry) error {
+			if e.Kind == source.KindDelete {
+				deletes++
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum2.ListErrors == 0 || deletes != 0 {
+			t.Fatalf("存量同名目录歧义必须中止前缀删除并计 ListErrors: sum=%+v deletes=%d", sum2, deletes)
+		}
+
+		// 3) 增量扫描仅收到普通文件变更（无目录删除/改名）时，若存量 gdrive_folders 已存在大小写或 Unicode 同名目录，
+		// 也必须在加载目录归属表时立刻计入 ListErrors 执行 fail-closed（修复第四轮 B2）
+		b3 := newDriveBackend()
+		b3.drives = []SharedDrive{{ID: "d1", Name: "Team A"}}
+		b3.nodes["f-root"] = driveFile{ID: "f-root", Name: "Root", MimeType: folderMimeType, Parents: []string{"d1"}}
+		b3.changes["tok-1"] = changesListResponse{
+			NewStartPageToken: "tok-2",
+			Changes: []changeItem{
+				{FileID: "fid-new", File: &driveFile{ID: "fid-new", Name: "ep.mkv", MimeType: "video/x-matroska", Size: "100", Parents: []string{"f-ok"}}},
+			},
+		}
+		startBackendServer(t, b3)
+
+		st3 := openTestStore(t)
+		const tid3 = "t-b2-incr-fileonly"
+		if err := st3.SaveGDriveState(ctx, store.GDriveState{TaskID: tid3, DriveID: "d1", FolderID: "f-root", ChangeToken: "tok-1"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st3.ReplaceGDriveFolders(ctx, tid3, map[string]string{
+			"f-ok": "Clean",
+			"f-u1": "Σhow",
+			"f-u2": "ςhow",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sum3, err := pForTest(t, st3).Scan(ctx, &config.TaskConfig{
+			ID: tid3, Name: "B2FileOnly", Enabled: true, SourceType: config.SourceTypeGDrive,
+			Src: srcRoot, Dst: filepath.Join(t.TempDir(), "strm"), Mode: config.ModeLocal,
+			Extensions: []string{".mkv"}, GDriveScanMode: config.GDriveScanModeAuto,
+		}, func(source.Entry) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum3.ListErrors == 0 {
+			t.Fatalf("仅普通文件变更时遇到存量 Unicode Case Folding (Σ/ς) 同名目录歧义也必须计入 ListErrors 执行 fail-closed: sum=%+v", sum3)
+		}
+
+		// 4) 全量扁平扫描检测 Unicode Case Folding 文件碰撞 (ﬀ.mkv vs FF.mp4) 与目录碰撞 (Σ vs ς)
+		b4 := newDriveBackend()
+		b4.drives = []SharedDrive{{ID: "d1", Name: "Team A"}}
+		b4.nodes["d1"] = driveFile{ID: "d1", Name: "Team A", MimeType: folderMimeType}
+		b4.nodes["f-s1"] = driveFile{ID: "f-s1", Name: "Σ", MimeType: folderMimeType, Parents: []string{"d1"}}
+		b4.nodes["f-s2"] = driveFile{ID: "f-s2", Name: "ς", MimeType: folderMimeType, Parents: []string{"d1"}}
+		b4.children["d1"] = []driveFile{
+			b4.nodes["f-s1"],
+			b4.nodes["f-s2"],
+			{ID: "fid-lig1", Name: "ﬀ.mkv", MimeType: "video/x-matroska", Size: "100", Parents: []string{"d1"}},
+			{ID: "fid-lig2", Name: "FF.mp4", MimeType: "video/mp4", Size: "100", Parents: []string{"d1"}},
+		}
+		b4.startToken = "tok-fold"
+		startBackendServer(t, b4)
+
+		st4 := openTestStore(t)
+		p4 := newTestProvider(t, Config{
+			Enabled: true, ClientID: "cid", ClientSecret: "sec", ParallelWorkers: 2, TimeoutSec: 5,
+			RootMappings: []config.GDriveRootMapping{{ID: "r1", LocalPath: "/mount/team", DriveName: "Team A", FolderPath: "/"}},
+		}, st4)
+		sum4, err := p4.Scan(ctx, &config.TaskConfig{
+			ID: "t-h3-fold-flat", Name: "H3FoldFlat", Enabled: true, SourceType: config.SourceTypeGDrive,
+			Src: "/mount/team", Dst: filepath.Join(t.TempDir(), "strm"), Mode: config.ModeLocal,
+			Extensions: []string{".mkv", ".mp4"}, GDriveScanMode: config.GDriveScanModeFull,
+		}, func(source.Entry) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum4.ListErrors < 1 || sum4.DuplicateCollisions < 1 {
+			t.Fatalf("扁平扫描应检测 Σ/ς 目录碰撞（ListErrors>=1 熔断）与 ﬀ.mkv/FF.mp4 文件重复碰撞（DuplicateCollisions>=1），实际 sum=%+v", sum4)
+		}
+	})
+
+	t.Run("H2_flat_overlay_enumerates_folder_moved_in_from_outside", func(t *testing.T) {
+		b := newDriveBackend()
+		b.drives = []SharedDrive{{ID: "d1", Name: "Team A"}}
+		b.nodes["d1"] = driveFile{ID: "d1", Name: "Team A", MimeType: folderMimeType}
+		b.nodes["f-root"] = driveFile{ID: "f-root", Name: "Root", MimeType: folderMimeType, Parents: []string{"d1"}}
+		b.nodes["f-outside-root"] = driveFile{ID: "f-outside-root", Name: "Outside", MimeType: folderMimeType, Parents: []string{"d1"}}
+		// Step 1/2 时 f-moved 位于 Outside（监控根之外），扁平扫描会丢弃其下文件
+		b.nodes["f-moved"] = driveFile{ID: "f-moved", Name: "MovedIn", MimeType: folderMimeType, Parents: []string{"f-outside-root"}}
+		b.children["d1"] = []driveFile{b.nodes["f-root"], b.nodes["f-outside-root"]}
+		b.children["f-outside-root"] = []driveFile{b.nodes["f-moved"]}
+		b.children["f-moved"] = []driveFile{
+			{ID: "fid-in", Name: "ep.mkv", MimeType: "video/x-matroska", Size: "123", Parents: []string{"f-moved"}},
+		}
+		// 构造 200 个子目录使非根 /Root 走路径 A 扁平扫描（同时验证 L2 200 阈值！）
+		rootChildren := make([]driveFile, 0, flatSubtreeFolderThreshold)
+		for i := range flatSubtreeFolderThreshold {
+			id := fmt.Sprintf("f-sub-%03d", i)
+			f := driveFile{ID: id, Name: fmt.Sprintf("D%03d", i), MimeType: folderMimeType, Parents: []string{"f-root"}}
+			b.nodes[id] = f
+			rootChildren = append(rootChildren, f)
+		}
+		b.children["f-root"] = rootChildren
+		b.startToken = "tok-s"
+		// Overlay 窗口期仅有文件夹 f-moved 移入 f-root 的事件（无子文件事件）
+		b.changes["tok-s"] = changesListResponse{
+			NewStartPageToken: "tok-e",
+			Changes: []changeItem{
+				{FileID: "f-moved", File: &driveFile{ID: "f-moved", Name: "MovedIn", MimeType: folderMimeType, Parents: []string{"f-root"}}},
+			},
+		}
+		startBackendServer(t, b)
+
+		st := openTestStore(t)
+		const srcRoot = "/mount/team/root"
+		task := &config.TaskConfig{
+			ID: "t-h2-movein", Name: "H2MoveIn", Enabled: true, SourceType: config.SourceTypeGDrive,
+			Src: srcRoot, Dst: filepath.Join(t.TempDir(), "strm"), Mode: config.ModeLocal,
+			Extensions: []string{".mkv"}, GDriveScanMode: config.GDriveScanModeFull,
+		}
+		p := pForTest(t, st)
+		var upserts []string
+		sum, err := p.Scan(ctx, task, func(e source.Entry) error {
+			if e.Kind == source.KindUpsert {
+				upserts = append(upserts, e.RelPath)
+			}
+			return nil
+		})
+		if err != nil || sum.ListErrors != 0 {
+			t.Fatalf("H2 移入子树扫描失败: sum=%+v err=%v", sum, err)
+		}
+		foundMoved := false
+		for _, u := range upserts {
+			if u == "MovedIn/ep.mkv" {
+				foundMoved = true
+			}
+		}
+		if !foundMoved {
+			t.Fatalf("从范围外移入的子树后代 MovedIn/ep.mkv 必须在 overlay 中补齐，实际 upserts=%v", upserts)
+		}
+	})
+
+	t.Run("H3_H4_incremental_rename_collision_precheck_aborts_old_deletes", func(t *testing.T) {
+		b := newDriveBackend()
+		b.drives = []SharedDrive{{ID: "d1", Name: "Team A"}}
+		b.nodes["f-root"] = driveFile{ID: "f-root", Name: "Root", MimeType: folderMimeType, Parents: []string{"d1"}}
+		b.nodes["f-dir"] = driveFile{ID: "f-dir", Name: "NewDir", MimeType: folderMimeType, Parents: []string{"f-root"}}
+		b.children["f-dir"] = []driveFile{
+			{ID: "fid-1", Name: "Movie.mkv", MimeType: "video/x-matroska", Size: "100", Parents: []string{"f-dir"}},
+		}
+		b.changes["tok-1"] = changesListResponse{
+			NewStartPageToken: "tok-2",
+			Changes: []changeItem{
+				{FileID: "f-dir", File: &driveFile{ID: "f-dir", Name: "NewDir", MimeType: folderMimeType, Parents: []string{"f-root"}}},
+			},
+		}
+		startBackendServer(t, b)
+
+		st := openTestStore(t)
+		const tid = "t-h4-rename"
+		const srcRoot = "/mount/team/root"
+		dstDir := filepath.Join(t.TempDir(), "strm")
+		if err := st.SaveGDriveState(ctx, store.GDriveState{TaskID: tid, DriveID: "d1", FolderID: "f-root", ChangeToken: "tok-1"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.ReplaceGDriveFolders(ctx, tid, map[string]string{"f-dir": "OldDir"}); err != nil {
+			t.Fatal(err)
+		}
+		// 存量库中已有大小写不同路径 newdir/movie.strm 归属于另一个存活视频 fid-other
+		if err := st.BatchUpsertFiles(ctx, []store.FileRecord{
+			{TaskID: tid, SrcPath: srcRoot + "/OldDir/Movie.mkv", StrmPath: filepath.Join(dstDir, "OldDir/Movie.strm"), FileID: "fid-1"},
+			{TaskID: tid, SrcPath: srcRoot + "/newdir/movie.mp4", StrmPath: filepath.Join(dstDir, "newdir/movie.strm"), FileID: "fid-other"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var deletes, upserts int
+		sum, err := pForTest(t, st).Scan(ctx, &config.TaskConfig{
+			ID: tid, Name: "H4Rename", Enabled: true, SourceType: config.SourceTypeGDrive,
+			Src: srcRoot, Dst: dstDir, Mode: config.ModeLocal,
+			Extensions: []string{".mkv", ".mp4"}, GDriveScanMode: config.GDriveScanModeAuto,
+		}, func(e source.Entry) error {
+			if e.Kind == source.KindDelete {
+				deletes++
+			} else {
+				upserts++
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum.ListErrors == 0 || deletes != 0 || upserts != 0 {
+			t.Fatalf("改名新子树存在大小写目标碰撞时必须整组中止且零旧删除，sum=%+v deletes=%d upserts=%d", sum, deletes, upserts)
+		}
+	})
+}
+
+func TestSharedDriveSubtreeParallelORBatchAndHugeRootParallelFiles(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("high_concurrency_subtree_skips_serial_flat_and_picks_deterministic_dup_winner", func(t *testing.T) {
+		b := newDriveBackend()
+		b.drives = []SharedDrive{{ID: "sd-big", Name: "DaoBi"}}
+		b.nodes["sd-big"] = driveFile{ID: "sd-big", Name: "DaoBi", MimeType: folderMimeType}
+		b.nodes["f-media"] = driveFile{ID: "f-media", Name: "Media-A", MimeType: folderMimeType, Parents: []string{"sd-big"}}
+		b.nodes["f-unrelated"] = driveFile{ID: "f-unrelated", Name: "Unrelated", MimeType: folderMimeType, Parents: []string{"sd-big"}}
+		b.children["sd-big"] = []driveFile{b.nodes["f-media"], b.nodes["f-unrelated"]}
+		b.nodes["f-show"] = driveFile{ID: "f-show", Name: "Show", MimeType: folderMimeType, Parents: []string{"f-media"}}
+		b.children["f-media"] = []driveFile{b.nodes["f-show"]}
+		// 故意乱序放入同基名 .mp4 / .mkv 及重复 .mkv，验证确定性胜出者且 ListErrors == 0
+		b.children["f-show"] = []driveFile{
+			{ID: "fid-z-mp4", Name: "ep01.mp4", MimeType: "video/mp4", Size: "200", Parents: []string{"f-show"}},
+			{ID: "fid-b-mkv", Name: "ep01.mkv", MimeType: "video/x-matroska", Size: "300", Parents: []string{"f-show"}},
+			{ID: "fid-a-mkv", Name: "ep01.mkv", MimeType: "video/x-matroska", Size: "300", Parents: []string{"f-show"}},
+			{ID: "fid-ok", Name: "ep02.mkv", MimeType: "video/x-matroska", Size: "400", Parents: []string{"f-show"}},
+		}
+		b.children["f-unrelated"] = []driveFile{
+			{ID: "fid-outside", Name: "outside.mkv", MimeType: "video/x-matroska", Size: "100", Parents: []string{"f-unrelated"}},
+		}
+		b.startToken = "tok-subtree-start"
+		startBackendServer(t, b)
+
+		st := openTestStore(t)
+		p := newTestProvider(t, Config{
+			Enabled: true, ClientID: "cid", ClientSecret: "sec", ParallelWorkers: 8, TimeoutSec: 5,
+			RootMappings: []config.GDriveRootMapping{{ID: "r1", LocalPath: "/rclone/DaoBi/Media-A", DriveName: "DaoBi", FolderPath: "/Media-A"}},
+		}, st)
+		task := &config.TaskConfig{
+			ID: "t-sub-par", Name: "SubPar", Enabled: true, SourceType: config.SourceTypeGDrive,
+			Src: "/rclone/DaoBi/Media-A", Dst: filepath.Join(t.TempDir(), "strm"), Mode: config.ModeLocal,
+			Extensions: []string{".mkv", ".mp4"}, GDriveScanMode: config.GDriveScanModeFull,
+		}
+		got := map[string]string{}
+		sum, err := p.Scan(ctx, task, func(e source.Entry) error {
+			got[e.RelPath] = e.FileID
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum.ListErrors != 0 || sum.DuplicateCollisions != 2 || sum.NextChangeToken != "tok-subtree-start" {
+			t.Fatalf("高并发非根子树应无阻塞错误、精确记录 2 处重名碰撞并保留起始游标: sum=%+v", sum)
+		}
+		if len(got) != 2 || got["Show/ep01.mkv"] != "fid-a-mkv" || got["Show/ep02.mkv"] != "fid-ok" {
+			t.Fatalf("应按 (collKey, RelPath, FileID) 确定性选出 fid-a-mkv 且不包含外部目录文件: got=%v", got)
+		}
+		// 绝不可发起全盘扁平查询（mimeType != folder）
+		for _, r := range requestsByPath(b.snapshotRequests(), "/drive/v3/files") {
+			q := r.Query.Get("q")
+			if q == fmt.Sprintf("mimeType != '%s' and trashed = false", folderMimeType) {
+				t.Fatalf("高并发非根子树不应回退到单流串行全盘扁平文件拉取: q=%s", q)
+			}
+		}
+	})
+
+	t.Run("huge_shared_root_switches_step2_to_parallel_or_batch_files", func(t *testing.T) {
+		origThreshold := flatMaxFoldersForSerialFiles
+		flatMaxFoldersForSerialFiles = 4
+		t.Cleanup(func() { flatMaxFoldersForSerialFiles = origThreshold })
+
+		b := newDriveBackend()
+		b.drives = []SharedDrive{{ID: "sd-huge", Name: "HugeRoot"}}
+		b.nodes["sd-huge"] = driveFile{ID: "sd-huge", Name: "HugeRoot", MimeType: folderMimeType}
+		for i := range 6 {
+			fid := fmt.Sprintf("dir-%02d", i)
+			f := driveFile{ID: fid, Name: fmt.Sprintf("D%02d", i), MimeType: folderMimeType, Parents: []string{"sd-huge"}}
+			b.nodes[fid] = f
+			b.children["sd-huge"] = append(b.children["sd-huge"], f)
+			b.children[fid] = []driveFile{
+				{ID: fmt.Sprintf("vid-%02d", i), Name: "movie.mkv", MimeType: "video/x-matroska", Size: "500", Parents: []string{fid}},
+			}
+		}
+		b.startToken = "tok-huge-start"
+		startBackendServer(t, b)
+
+		st := openTestStore(t)
+		p := newTestProvider(t, Config{
+			Enabled: true, ClientID: "cid", ClientSecret: "sec", ParallelWorkers: 4, TimeoutSec: 5,
+			RootMappings: []config.GDriveRootMapping{{ID: "r1", LocalPath: "/rclone/HugeRoot", DriveName: "HugeRoot", FolderPath: "/"}},
+		}, st)
+		task := &config.TaskConfig{
+			ID: "t-huge-root", Name: "HugeRoot", Enabled: true, SourceType: config.SourceTypeGDrive,
+			Src: "/rclone/HugeRoot", Dst: filepath.Join(t.TempDir(), "strm"), Mode: config.ModeLocal,
+			Extensions: []string{".mkv"}, GDriveScanMode: config.GDriveScanModeFull,
+		}
+		var count int
+		sum, err := p.Scan(ctx, task, func(source.Entry) error { count++; return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum.ListErrors != 0 || count != 6 || sum.NextChangeToken != "tok-huge-start" {
+			t.Fatalf("超大共享盘根目录并行文件拉取异常: sum=%+v count=%d", sum, count)
+		}
+		var sawParallelFilesOnly bool
+		for _, r := range requestsByPath(b.snapshotRequests(), "/drive/v3/files") {
+			q := r.Query.Get("q")
+			if q == fmt.Sprintf("mimeType != '%s' and trashed = false", folderMimeType) {
+				t.Fatalf("超过阈值的大根目录 Step 2 不应走单流串行全盘拉取: q=%s", q)
+			}
+			if strings.Contains(q, "in parents") && strings.Contains(q, fmt.Sprintf("mimeType != '%s'", folderMimeType)) {
+				sawParallelFilesOnly = true
+			}
+		}
+		if !sawParallelFilesOnly {
+			t.Fatal("超大共享盘根目录 Step 2 应走带 mimeType != folder 的并行 OR 批量查询")
+		}
+	})
+
+	t.Run("min_file_size_and_sync_metadata_filtered_before_collision_and_pagination_drift_deduped", func(t *testing.T) {
+		b := newDriveBackend()
+		b.drives = []SharedDrive{{ID: "sd-flt", Name: "FilterDrive"}}
+		b.nodes["sd-flt"] = driveFile{ID: "sd-flt", Name: "FilterDrive", MimeType: folderMimeType}
+		b.nodes["f-sub"] = driveFile{ID: "f-sub", Name: "Movies", MimeType: folderMimeType, Parents: []string{"sd-flt"}}
+		b.children["sd-flt"] = []driveFile{b.nodes["f-sub"]}
+		// 10KB 样本 Movie.mkv 排在 4GB Movie.mp4 前面；另有两份重名 .nfo（SyncMetadata=false 应直接忽略）
+		// 以及跨页漂移重复返回的同一个 fileID（fid-drift）
+		b.children["f-sub"] = []driveFile{
+			{ID: "fid-tiny", Name: "Movie.mkv", MimeType: "video/x-matroska", Size: "10240", Parents: []string{"f-sub"}},
+			{ID: "fid-valid", Name: "Movie.mp4", MimeType: "video/mp4", Size: "4294967296", Parents: []string{"f-sub"}},
+			{ID: "fid-nfo-1", Name: "Movie.nfo", MimeType: "application/xml", Size: "100", Parents: []string{"f-sub"}},
+			{ID: "fid-nfo-2", Name: "movie.nfo", MimeType: "application/xml", Size: "100", Parents: []string{"f-sub"}},
+			{ID: "fid-drift", Name: "Unique.mkv", MimeType: "video/x-matroska", Size: "104857600", Parents: []string{"f-sub"}},
+			{ID: "fid-drift", Name: "Unique.mkv", MimeType: "video/x-matroska", Size: "104857600", Parents: []string{"f-sub"}},
+		}
+		b.startToken = "tok-flt"
+		startBackendServer(t, b)
+
+		// 1) 高并发非根子树（并行 OR BFS 路径）
+		st1 := openTestStore(t)
+		p1 := newTestProvider(t, Config{
+			Enabled: true, ClientID: "cid", ClientSecret: "sec", ParallelWorkers: 8, TimeoutSec: 5,
+			RootMappings: []config.GDriveRootMapping{{ID: "r1", LocalPath: "/rclone/FilterDrive/Movies", DriveName: "FilterDrive", FolderPath: "/Movies"}},
+		}, st1)
+		task1 := &config.TaskConfig{
+			ID: "t-flt-bfs", Name: "FilterBFS", Enabled: true, SourceType: config.SourceTypeGDrive,
+			Src: "/rclone/FilterDrive/Movies", Dst: filepath.Join(t.TempDir(), "strm1"), Mode: config.ModeLocal,
+			Extensions: []string{".mkv", ".mp4"}, MinFileSize: "50MB", SyncMetadata: false,
+			MetadataExtensions: []string{".nfo"}, GDriveScanMode: config.GDriveScanModeFull,
+		}
+		var got1 []string
+		sum1, err := p1.Scan(ctx, task1, func(e source.Entry) error {
+			got1 = append(got1, e.RelPath+":"+e.FileID)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum1.ListErrors != 0 || sum1.DuplicateCollisions != 0 || len(got1) != 2 {
+			t.Fatalf("MinFileSize/SyncMetadata 过滤与跨页同 FileID 去重异常: sum=%+v got=%v", sum1, got1)
+		}
+		if got1[0] != "Movie.mp4:fid-valid" || got1[1] != "Unique.mkv:fid-drift" {
+			t.Fatalf("有效 4GB Movie.mp4 必须胜出且 fid-drift 仅产出一次: got=%v", got1)
+		}
+
+		// 2) 中小共享盘根目录（scanFullSharedFlat Step 2 路径）同样必须按确定性规则选主，不因返回顺序漂移
+		b.children["f-sub"] = []driveFile{
+			{ID: "fid-z-mp4", Name: "Tie.mp4", MimeType: "video/mp4", Size: "104857600", Parents: []string{"f-sub"}},
+			{ID: "fid-a-mkv", Name: "Tie.mkv", MimeType: "video/x-matroska", Size: "104857600", Parents: []string{"f-sub"}},
+			{ID: "fid-tiny", Name: "Movie.mkv", MimeType: "video/x-matroska", Size: "10240", Parents: []string{"f-sub"}},
+			{ID: "fid-valid", Name: "Movie.mp4", MimeType: "video/mp4", Size: "4294967296", Parents: []string{"f-sub"}},
+		}
+		st2 := openTestStore(t)
+		p2 := newTestProvider(t, Config{
+			Enabled: true, ClientID: "cid", ClientSecret: "sec", ParallelWorkers: 2, TimeoutSec: 5,
+			RootMappings: []config.GDriveRootMapping{{ID: "r1", LocalPath: "/rclone/FilterDrive", DriveName: "FilterDrive", FolderPath: "/"}},
+		}, st2)
+		task2 := &config.TaskConfig{
+			ID: "t-flt-flat", Name: "FilterFlat", Enabled: true, SourceType: config.SourceTypeGDrive,
+			Src: "/rclone/FilterDrive", Dst: filepath.Join(t.TempDir(), "strm2"), Mode: config.ModeLocal,
+			Extensions: []string{".mkv", ".mp4"}, MinFileSize: "50MB", SyncMetadata: false,
+			MetadataExtensions: []string{".nfo"}, GDriveScanMode: config.GDriveScanModeFull,
+		}
+		var got2 []string
+		sum2, err := p2.Scan(ctx, task2, func(e source.Entry) error {
+			got2 = append(got2, e.RelPath+":"+e.FileID)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum2.ListErrors != 0 || sum2.DuplicateCollisions != 1 || len(got2) != 2 {
+			t.Fatalf("扁平扫描 Step 2 过滤与确定性选主异常: sum=%+v got=%v", sum2, got2)
+		}
+		if got2[0] != "Movies/Movie.mp4:fid-valid" || got2[1] != "Movies/Tie.mkv:fid-a-mkv" {
+			t.Fatalf("扁平扫描 Step 2 应确定性选出 Tie.mkv(fid-a-mkv) 与有效 Movie.mp4: got=%v", got2)
+		}
+	})
 }

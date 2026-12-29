@@ -47,7 +47,7 @@ jobs:
         run: |
           set -euo pipefail
           VER="${VERSION#v}"
-          if [ -z "$VER" ] || [ "$VER" = "main" ]; then VER="1.0.0"; fi
+          if [ -z "$VER" ] || [ "$VER" = "main" ]; then VER="1.1.0"; fi
           mkdir -p dist
           for spec in "linux amd64 linux-amd64" "linux arm64 linux-arm64" "darwin arm64 darwin-arm64"; do
             set -- $spec

@@ -297,3 +297,174 @@ func TestSecretStorePermissionsAndLifecycle(t *testing.T) {
 		t.Fatalf("清理后加载应返回空: secret=%q err=%v", secret, err)
 	}
 }
+
+func TestDirectProvidersConfigNormalizeValidateAndSecretSanitize(t *testing.T) {
+	cfg := Config{
+		Enabled: true,
+		Rclone: RcloneConfig{
+			Enabled:           true,
+			Endpoint:          " http://127.0.0.1:5572/ ",
+			Username:          " admin ",
+			PasswordInput:     "rc-pass-secret",
+			FastList:          true,
+			ServeEnabled:      true,
+			ParallelWorkers:   99,
+			RequestTimeoutSec: 9999,
+			MaxRetries:        999999,
+			RootMappings: []RcloneRootMapping{
+				{Name: "主盘", LocalPath: "/rclone/media/", RemoteName: "gd:", RemotePath: "/Media/"},
+			},
+		},
+		OpenList: OpenListConfig{
+			Enabled:       true,
+			Endpoint:      "https://alist.example.test/",
+			AuthType:      "PASSWORD",
+			Username:      "ol-user",
+			PasswordInput: "ol-pass-secret",
+			TokenInput:    "ol-token-secret",
+			MaxRetries:    999999,
+			RootMappings: []OpenListRootMapping{
+				{Name: "115", LocalPath: "/openlist/115/", RemotePath: "/115/"},
+			},
+		},
+		CloudDrive2: CloudDrive2Config{
+			Enabled:       true,
+			Endpoint:      "http://127.0.0.1:19798/",
+			AuthType:      "token",
+			PasswordInput: "cd2-pass-secret",
+			TokenInput:    "cd2-token-secret",
+			MaxRetries:    999999,
+			RootMappings: []CloudDrive2RootMapping{
+				{Name: "CD2", LocalPath: "/cd2/115/", RemotePath: "/115open/"},
+			},
+		},
+		Tasks: []TaskConfig{
+			{Name: "RC任务", Enabled: true, SourceType: "RCLONE", Src: "/rclone/media", Dst: "/strm/rc", Mode: ModeLocal},
+			{Name: "OL任务", Enabled: true, SourceType: "openlist", Src: "/openlist/115", Dst: "/strm/ol", Mode: ModeLocal},
+			{Name: "CD2任务", Enabled: true, SourceType: "clouddrive2", Src: "/cd2/115", Dst: "/strm/cd2", Mode: ModeLocal},
+		},
+	}
+	cfg.Normalize()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("合法直连数据源配置校验失败: %v", err)
+	}
+	if cfg.Rclone.Endpoint != "http://127.0.0.1:5572" || cfg.Rclone.ParallelWorkers != MaxDirectWorkers ||
+		cfg.Rclone.RequestTimeoutSec != MaxDirectTimeoutSec || cfg.Rclone.MaxRetries != MaxDirectMaxRetries ||
+		cfg.OpenList.MaxRetries != MaxDirectMaxRetries || cfg.CloudDrive2.MaxRetries != MaxDirectMaxRetries {
+		t.Fatalf("直连源并发/超时/重试上限夹取异常: rc=%+v ol=%+v cd2=%+v", cfg.Rclone, cfg.OpenList, cfg.CloudDrive2)
+	}
+	if cfg.Rclone.RootMappings[0].RemoteName != "gd" || cfg.Rclone.RootMappings[0].LocalPath != "/rclone/media" {
+		t.Fatalf("Rclone 根映射规范化异常: %+v", cfg.Rclone.RootMappings[0])
+	}
+	if cfg.OpenList.AuthType != DirectAuthTypePassword || cfg.CloudDrive2.AuthType != DirectAuthTypeToken {
+		t.Fatalf("AuthType 规范化异常: ol=%q cd2=%q", cfg.OpenList.AuthType, cfg.CloudDrive2.AuthType)
+	}
+	if cfg.Tasks[0].SourceType != SourceTypeRclone || cfg.Tasks[1].SourceType != SourceTypeOpenList || cfg.Tasks[2].SourceType != SourceTypeCloudDrive2 {
+		t.Fatalf("任务 SourceType 规范化异常: %+v", cfg.Tasks)
+	}
+
+	// ToMap 绝不能泄露任何直连密码或令牌明文
+	raw, err := json.Marshal(cfg.ToMap())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"rc-pass-secret", "ol-pass-secret", "ol-token-secret", "cd2-pass-secret", "cd2-token-secret"} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("ToMap 泄露了直连凭据 %q: %s", secret, raw)
+		}
+	}
+
+	// 非法协议与映射应被 Validate 拦截
+	badCases := []struct {
+		name string
+		mod  func(*Config)
+	}{
+		{"rclone非法协议", func(c *Config) { c.Rclone.Endpoint = "ftp://127.0.0.1:5572" }},
+		{"rclone空remoteName", func(c *Config) { c.Rclone.RootMappings[0].RemoteName = "" }},
+		{"openlist非法协议", func(c *Config) { c.OpenList.Endpoint = "ws://127.0.0.1:5244" }},
+		{"openlist相对路径", func(c *Config) { c.OpenList.RootMappings[0].LocalPath = "rel/path" }},
+		{"cd2非法协议", func(c *Config) { c.CloudDrive2.Endpoint = "grpc://127.0.0.1:19798" }},
+		{"cd2相对远程路径", func(c *Config) { c.CloudDrive2.RootMappings[0].RemotePath = "115open" }},
+		{"gdrive重复local_path", func(c *Config) {
+			c.GDrive.RootMappings = []GDriveRootMapping{
+				{ID: "g1", LocalPath: "/gd/a", FolderPath: "/A"},
+				{ID: "g2", LocalPath: "/gd/a/", FolderPath: "/B"},
+			}
+		}},
+		{"rclone重复local_path", func(c *Config) {
+			c.Rclone.RootMappings = append(c.Rclone.RootMappings, RcloneRootMapping{
+				ID: "rc-dup", LocalPath: "/rclone/media/", RemoteName: "gd2", RemotePath: "/Other",
+			})
+		}},
+		{"openlist重复local_path", func(c *Config) {
+			c.OpenList.RootMappings = append(c.OpenList.RootMappings, OpenListRootMapping{
+				ID: "ol-dup", LocalPath: "/openlist/115/", RemotePath: "/Other",
+			})
+		}},
+		{"cd2重复local_path", func(c *Config) {
+			c.CloudDrive2.RootMappings = append(c.CloudDrive2.RootMappings, CloudDrive2RootMapping{
+				ID: "cd2-dup", LocalPath: "/cd2/115/", RemotePath: "/Other",
+			})
+		}},
+	}
+	for _, bc := range badCases {
+		cp := cfg.Clone()
+		bc.mod(&cp)
+		if err := cp.Validate(); err == nil {
+			t.Errorf("非法配置场景 %q 应校验失败", bc.name)
+		}
+	}
+
+	// RemoteSecrets 0600 落盘与 PurgeAll 清理
+	ss := NewSecretStore(t.TempDir())
+	wantSec := RemoteSecrets{
+		RclonePassword:      "rp",
+		OpenListPassword:    "op",
+		OpenListToken:       "ot",
+		CloudDrive2Password: "cp",
+		CloudDrive2Token:    "ct",
+	}
+	if err := ss.SaveRemoteSecrets(wantSec); err != nil {
+		t.Fatalf("SaveRemoteSecrets 失败: %v", err)
+	}
+	fi, err := os.Stat(ss.remoteSecretsPath())
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("remote_secrets.json 权限应为 0600: fi=%v err=%v", fi, err)
+	}
+	gotSec, err := ss.LoadRemoteSecrets()
+	if err != nil || gotSec != wantSec {
+		t.Fatalf("LoadRemoteSecrets=%+v want=%+v err=%v", gotSec, wantSec, err)
+	}
+	if err := ss.PurgeAll(); err != nil {
+		t.Fatal(err)
+	}
+	if gotSec, err := ss.LoadRemoteSecrets(); err != nil || gotSec != (RemoteSecrets{}) {
+		t.Fatalf("PurgeAll 后 RemoteSecrets 应为空: %+v err=%v", gotSec, err)
+	}
+
+	// CleanRemotePosixPath 与 Normalize 必须完整保留远端目录段首尾空格
+	spaced := Default()
+	spaced.Rclone.RootMappings = []RcloneRootMapping{{LocalPath: "/rc/s", RemoteName: "gd", RemotePath: "/Media /"}}
+	spaced.OpenList.RootMappings = []OpenListRootMapping{{LocalPath: "/ol/s", RemotePath: "/ 115 /Sub /"}}
+	spaced.CloudDrive2.RootMappings = []CloudDrive2RootMapping{{LocalPath: "/cd2/s", RemotePath: "/115open /"}}
+	spaced.Normalize()
+	if spaced.Rclone.RootMappings[0].RemotePath != "/Media " ||
+		spaced.OpenList.RootMappings[0].RemotePath != "/ 115 /Sub " ||
+		spaced.CloudDrive2.RootMappings[0].RemotePath != "/115open " {
+		t.Fatalf("远端路径首尾空格不应被 TrimSpace 改写: rc=%q ol=%q cd2=%q",
+			spaced.Rclone.RootMappings[0].RemotePath,
+			spaced.OpenList.RootMappings[0].RemotePath,
+			spaced.CloudDrive2.RootMappings[0].RemotePath,
+		)
+	}
+
+	// 负数 MaxRetries 回落默认值 3，0 保留为显式不重试
+	neg := Default()
+	neg.Rclone.MaxRetries = -1
+	neg.OpenList.MaxRetries = -2
+	neg.CloudDrive2.MaxRetries = 0
+	neg.Normalize()
+	if neg.Rclone.MaxRetries != DefaultDirectMaxRetries || neg.OpenList.MaxRetries != DefaultDirectMaxRetries || neg.CloudDrive2.MaxRetries != 0 {
+		t.Fatalf("MaxRetries 负数回落或 0 保留异常: rc=%d ol=%d cd2=%d", neg.Rclone.MaxRetries, neg.OpenList.MaxRetries, neg.CloudDrive2.MaxRetries)
+	}
+}

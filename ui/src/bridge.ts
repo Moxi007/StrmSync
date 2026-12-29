@@ -121,13 +121,33 @@ function errorMessage(err: unknown): string {
   return String(err)
 }
 
+function resolveIframePluginId(explicit?: string): string {
+  const direct = explicit?.trim()
+  if (direct) return direct
+  if (typeof window !== 'undefined') {
+    try {
+      const params = new URLSearchParams(window.location.search)
+      const fromQuery = (params.get('plugin_id') || params.get('pluginId') || '').trim()
+      if (fromQuery) return fromQuery
+      const match = window.location.pathname.match(/\/plugins?\/(?:ui|assets|static|proxy)\/([^/]+)/i)
+      if (match?.[1]) return decodeURIComponent(match[1])
+    } catch {
+      // fallthrough
+    }
+  }
+  const fromEnv = (import.meta.env?.VITE_PLUGIN_ID as string | undefined)?.trim()
+  return fromEnv || 'StrmSync'
+}
+
 /** community 沙箱 iframe 桥：优先复用宿主 /api/v1/plugin/bridge.js */
-export function createIframeBridge(pluginId = 'StrmSync'): PluginBridge {
+export function createIframeBridge(pluginId?: string): PluginBridge {
+  const resolvedPluginId = resolveIframePluginId(pluginId)
+  const defaultLogScope = `plugin:${resolvedPluginId}`
   const getClient = (): MPPluginBridgeClient | undefined => {
     if (typeof window === 'undefined') return undefined
     return window.mpPluginBridge || window.mpBridge
   }
-  const proxyBase = `/api/v1/plugin/proxy/${encodeURIComponent(pluginId)}`
+  const proxyBase = `/api/v1/plugin/proxy/${encodeURIComponent(resolvedPluginId)}`
 
   const getTheme = (): ThemeMode => {
     if (typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light') {
@@ -173,19 +193,19 @@ export function createIframeBridge(pluginId = 'StrmSync'): PluginBridge {
           // fallthrough
         }
       }
-      console.info(`[StrmSync:${kind}] ${message}`)
+      console.info(`[${resolvedPluginId}:${kind}] ${message}`)
     },
     openLogModal(opts) {
       const client = getClient()
       if (client?.openLogModal) {
         try {
-          void Promise.resolve(client.openLogModal({ scope: opts?.scope || 'plugin:StrmSync' })).catch(() => {})
+          void Promise.resolve(client.openLogModal({ scope: opts?.scope || defaultLogScope })).catch(() => {})
           return
         } catch {
           // fallthrough
         }
       }
-      console.info('[StrmSync] 打开插件日志', opts?.scope || 'plugin:StrmSync')
+      console.info(`[${resolvedPluginId}] 打开插件日志`, opts?.scope || defaultLogScope)
     },
     getTheme,
     onThemeChange(cb) {
@@ -206,6 +226,8 @@ export function createIframeBridge(pluginId = 'StrmSync'): PluginBridge {
 
 /** official / verified 同源 Shadow DOM 挂载桥 */
 export function createShadowBridge(ctx: HostMountContext): PluginBridge {
+  const resolvedPluginId = (ctx.pluginId || '').trim() || 'StrmSync'
+  const defaultLogScope = `plugin:${resolvedPluginId}`
   let currentTheme: ThemeMode = (ctx.getTheme?.() ?? ctx.theme) === 'light' ? 'light' : 'dark'
 
   return {
@@ -226,26 +248,26 @@ export function createShadowBridge(ctx: HostMountContext): PluginBridge {
     toast(kind, message) {
       const t = ctx.toast
       if (!t) {
-        console.info(`[StrmSync:${kind}] ${message}`)
+        console.info(`[${resolvedPluginId}:${kind}] ${message}`)
         return
       }
       const fn = t[kind] || t.info
       try {
         fn?.(message)
       } catch (err) {
-        console.warn('[StrmSync] toast 调用失败', errorMessage(err))
+        console.warn(`[${resolvedPluginId}] toast 调用失败`, errorMessage(err))
       }
     },
     openLogModal(opts) {
       if (ctx.openLogModal) {
         try {
-          ctx.openLogModal({ scope: opts?.scope || 'plugin:StrmSync' })
+          ctx.openLogModal({ scope: opts?.scope || defaultLogScope })
           return
         } catch {
           // fallthrough
         }
       }
-      ctx.toast?.info?.('请在 MoviePilot 插件日志中查看 StrmSync 日志')
+      ctx.toast?.info?.(`请在 MoviePilot 插件日志中查看 ${resolvedPluginId} 日志`)
     },
     getTheme: () => currentTheme,
     onThemeChange(cb) {

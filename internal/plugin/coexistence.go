@@ -5,12 +5,49 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 	"github.com/Moxi007/StrmSync/internal/config"
 )
 
-const kvKeyLastTransferID = "last_transfer_id"
+const (
+	kvKeyLastTransferID     = "last_transfer_id"
+	kvKeyPendingRefreshDirs = "pending_refresh_dirs"
+	hostDirsCacheTTL        = 15 * time.Second
+)
+
+func (p *Plugin) invalidateHostDirsCache() {
+	p.hostDirsMu.Lock()
+	p.hostDirsCache = nil
+	p.hostDirsAt = time.Time{}
+	p.hostDirsMu.Unlock()
+}
+
+// getCachedHostDirectories 带短 TTL 缓存读取宿主目录映射（仅缓存成功响应，错误永不缓存以守住 fail-closed）。
+func (p *Plugin) getCachedHostDirectories(ctx context.Context) ([]pluginsdk.DirectoryMapping, error) {
+	host := p.getHost()
+	if host == nil {
+		return nil, fmt.Errorf("宿主能力桥不可用，无法完成 MoviePilot 原生 STRM 目录冲突校验")
+	}
+	p.hostDirsMu.RLock()
+	if p.hostDirsCache != nil && time.Since(p.hostDirsAt) < hostDirsCacheTTL {
+		out := append([]pluginsdk.DirectoryMapping(nil), p.hostDirsCache...)
+		p.hostDirsMu.RUnlock()
+		return out, nil
+	}
+	p.hostDirsMu.RUnlock()
+
+	dirs, err := host.ListDirectories(ctx)
+	if err != nil {
+		return nil, err
+	}
+	p.hostDirsMu.Lock()
+	p.hostDirsCache = append([]pluginsdk.DirectoryMapping(nil), dirs...)
+	p.hostDirsAt = time.Now()
+	p.hostDirsMu.Unlock()
+	return dirs, nil
+}
 
 // NativeConflict 描述插件任务输出目录与 MP 原生 STRM 目录的冲突。
 type NativeConflict struct {
@@ -62,14 +99,14 @@ func CheckHostDirConflicts(tasks []config.TaskConfig, hostDirs []pluginsdk.Direc
 	return conflicts
 }
 
-// checkTaskConflictAgainstHost 查询宿主目录列表并校核单个任务（严格 fail-closed：宿主桥不可用或查询失败均拒绝放行）。
+// checkTaskConflictAgainstHost 实时查询宿主目录列表并校核单个任务（写入前绝不复用概览短缓存，严格 fail-closed）。
 func (p *Plugin) checkTaskConflictAgainstHost(ctx context.Context, task *config.TaskConfig) error {
 	if task == nil {
 		return nil
 	}
 	host := p.getHost()
 	if host == nil {
-		return fmt.Errorf("宿主能力桥不可用，无法完成 MoviePilot 原生 STRM 目录冲突校验")
+		return fmt.Errorf("无法完成 MoviePilot 原生 STRM 目录冲突校验（宿主能力桥不可用）")
 	}
 	dirs, err := host.ListDirectories(ctx)
 	if err != nil {
@@ -205,12 +242,17 @@ func (p *Plugin) catchupTransfers(ctx context.Context) int {
 	}
 
 	count := 0
+	var highestContiguousID int64
+	hasContiguousAdvance := false
 	for _, item := range page.Items {
 		if ctx.Err() != nil {
 			break
 		}
 		if !item.Status {
-			p.setTransferCursor(ctx, item.ID, true)
+			if item.ID > highestContiguousID {
+				highestContiguousID = item.ID
+				hasContiguousAdvance = true
+			}
 			continue
 		}
 		if !p.processTransferRecord(ctx, cfg, item.ID, item.DestStorage, item.DestPath, item.StrmPath) {
@@ -221,8 +263,15 @@ func (p *Plugin) catchupTransfers(ctx context.Context) int {
 			})
 			break
 		}
-		p.setTransferCursor(ctx, item.ID, true)
+		if item.ID > highestContiguousID {
+			highestContiguousID = item.ID
+			hasContiguousAdvance = true
+		}
 		count++
+	}
+	// 仅在连续成功前缀结束时写一次 KVSet（KVSet 失败不视为持久化完成）
+	if hasContiguousAdvance {
+		p.setTransferCursor(ctx, highestContiguousID, true)
 	}
 	return count
 }
@@ -275,23 +324,37 @@ func (p *Plugin) setTransferCursor(ctx context.Context, transferID int64, markIn
 	if transferID < 0 {
 		return
 	}
-	p.mu.Lock()
-	changed := false
-	if markInit && !p.cursorInitialized {
-		p.cursorInitialized = true
-		changed = true
-	}
-	if transferID > p.lastTransferID {
-		p.lastTransferID = transferID
-		changed = true
-	}
-	cur := p.lastTransferID
+	p.mu.RLock()
+	curInit := p.cursorInitialized
+	curID := p.lastTransferID
 	host := p.host
-	p.mu.Unlock()
+	p.mu.RUnlock()
 
-	if changed && host != nil {
-		_ = host.KVSet(ctx, kvKeyLastTransferID, cur)
+	nextInit := curInit || markInit
+	nextID := curID
+	if transferID > nextID {
+		nextID = transferID
 	}
+	if nextInit == curInit && nextID == curID {
+		return
+	}
+	if host != nil {
+		if err := host.KVSet(ctx, kvKeyLastTransferID, nextID); err != nil {
+			p.log.Log("WARN", "持久化整理游标 KVSet 失败，保留旧游标待重试", map[string]any{
+				"transfer_id": nextID,
+				"error":       err.Error(),
+			})
+			return
+		}
+	}
+	p.mu.Lock()
+	if nextInit {
+		p.cursorInitialized = true
+	}
+	if nextID > p.lastTransferID {
+		p.lastTransferID = nextID
+	}
+	p.mu.Unlock()
 }
 
 // handleMediaScraped 响应 MP 刮削完成事件，对路径命中的已启用任务（含本地挂载可达的 GDrive 任务）同步新增伴生元数据。

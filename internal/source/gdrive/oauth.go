@@ -456,33 +456,50 @@ func (p *Provider) loadTokenLocked() {
 	p.token = &tok
 }
 
-// validToken 返回有效访问令牌；OAuth 模式自动用 refresh_token 刷新，Service Account 模式自动用 RS256 JWT 签发。
+// validToken 返回有效访问令牌；热路径使用 RLock 支持多协程并发零互斥读取，过期时再切写锁刷新。
 func (p *Provider) validToken(ctx context.Context) (*oauthToken, error) {
 	cfg := p.configSnapshot()
 	if cfg.AuthType == config.GDriveAuthTypeServiceAccount {
-		p.tokenMu.Lock()
+		p.tokenMu.RLock()
 		tok := p.saToken
-		p.tokenMu.Unlock()
 		if tok != nil && tok.AccessToken != "" && !tok.expired() {
-			return tok, nil
+			cp := *tok
+			p.tokenMu.RUnlock()
+			return &cp, nil
 		}
+		p.tokenMu.RUnlock()
 		return p.mintServiceAccountToken(ctx, false)
 	}
 
-	p.tokenMu.Lock()
-	if !p.tokenLoaded {
-		p.loadTokenLocked()
+	p.tokenMu.RLock()
+	loaded := p.tokenLoaded
+	var tokCopy oauthToken
+	hasTok := false
+	if loaded && p.token != nil {
+		tokCopy = *p.token
+		hasTok = true
 	}
-	tok := p.token
-	p.tokenMu.Unlock()
+	p.tokenMu.RUnlock()
 
-	if tok == nil || (tok.AccessToken == "" && tok.RefreshToken == "") {
+	if !loaded {
+		p.tokenMu.Lock()
+		if !p.tokenLoaded {
+			p.loadTokenLocked()
+		}
+		if p.token != nil {
+			tokCopy = *p.token
+			hasTok = true
+		}
+		p.tokenMu.Unlock()
+	}
+
+	if !hasTok || (tokCopy.AccessToken == "" && tokCopy.RefreshToken == "") {
 		return nil, errors.New("Google Drive 尚未授权，请先完成 OAuth 认证")
 	}
-	if tok.AccessToken != "" && !tok.expired() {
-		return tok, nil
+	if tokCopy.AccessToken != "" && !tokCopy.expired() {
+		return &tokCopy, nil
 	}
-	if tok.RefreshToken == "" {
+	if tokCopy.RefreshToken == "" {
 		return nil, errors.New("Google Drive 访问令牌已过期，请重新授权")
 	}
 	return p.refreshToken(ctx, false)

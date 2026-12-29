@@ -15,29 +15,53 @@ import (
 	"github.com/Moxi007/StrmSync/internal/store"
 )
 
-// ServeProxyHTTP 接管宿主 /api/v1/plugin/proxy/StrmSync/* 透明代理请求（纯标准库 net/http）。
+// ServeProxyHTTP 接管宿主 /api/v1/plugin/proxy/StrmSync/* 透明代理请求（预构建路由表，零每请求分配）。
 func (p *Plugin) ServeProxyHTTP(w http.ResponseWriter, r *http.Request) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /ping", p.handlePing)
-	mux.HandleFunc("GET /overview", p.handleOverview)
-	mux.HandleFunc("GET /config", p.handleGetConfig)
-	mux.HandleFunc("PUT /config", p.handlePutConfig)
-	mux.HandleFunc("POST /tasks/{id}/run", p.handleRunTask)
-	mux.HandleFunc("POST /tasks/{id}/stop", p.handleStopTask)
-	mux.HandleFunc("POST /tasks/{id}/reset-token", p.handleResetGDriveToken)
-	mux.HandleFunc("POST /paths/check", p.handleCheckPath)
-	mux.HandleFunc("GET /host/directories", p.handleHostDirectories)
-	mux.HandleFunc("GET /history", p.handleHistory)
-	mux.HandleFunc("DELETE /history", p.handleClearHistory)
-	mux.HandleFunc("GET /gdrive/status", p.handleGDriveStatus)
-	mux.HandleFunc("POST /gdrive/credentials/import", p.handleGDriveImportCredentials)
-	mux.HandleFunc("GET /gdrive/auth/url", p.handleGDriveAuthURL)
-	mux.HandleFunc("POST /gdrive/auth/code", p.handleGDriveAuthCode)
-	mux.HandleFunc("POST /gdrive/auth/revoke", p.handleGDriveRevoke)
-	mux.HandleFunc("GET /gdrive/drives", p.handleGDriveDrives)
-	mux.HandleFunc("POST /gdrive/mappings/test", p.handleGDriveTestMapping)
+	p.ensureProxyMux().ServeHTTP(w, r)
+}
 
-	mux.ServeHTTP(w, r)
+func (p *Plugin) ensureProxyMux() *http.ServeMux {
+	p.proxyMuxOnce.Do(func() {
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /ping", p.handlePing)
+		mux.HandleFunc("GET /progress", p.handleProgress)
+		mux.HandleFunc("GET /overview", p.handleOverview)
+		mux.HandleFunc("GET /config", p.handleGetConfig)
+		mux.HandleFunc("PUT /config", p.handlePutConfig)
+		mux.HandleFunc("POST /tasks/{id}/run", p.handleRunTask)
+		mux.HandleFunc("POST /tasks/{id}/stop", p.handleStopTask)
+		mux.HandleFunc("POST /tasks/{id}/reset-token", p.handleResetGDriveToken)
+		mux.HandleFunc("POST /paths/check", p.handleCheckPath)
+		mux.HandleFunc("GET /host/directories", p.handleHostDirectories)
+		mux.HandleFunc("GET /history", p.handleHistory)
+		mux.HandleFunc("DELETE /history", p.handleClearHistory)
+		mux.HandleFunc("GET /gdrive/status", p.handleGDriveStatus)
+		mux.HandleFunc("POST /gdrive/credentials/import", p.handleGDriveImportCredentials)
+		mux.HandleFunc("GET /gdrive/auth/url", p.handleGDriveAuthURL)
+		mux.HandleFunc("POST /gdrive/auth/code", p.handleGDriveAuthCode)
+		mux.HandleFunc("POST /gdrive/auth/revoke", p.handleGDriveRevoke)
+		mux.HandleFunc("GET /gdrive/drives", p.handleGDriveDrives)
+		mux.HandleFunc("POST /gdrive/mappings/test", p.handleGDriveTestMapping)
+		mux.HandleFunc("POST /providers/rclone/test", p.handleTestRclone)
+		mux.HandleFunc("POST /providers/openlist/test", p.handleTestOpenList)
+		mux.HandleFunc("POST /providers/clouddrive2/test", p.handleTestCloudDrive2)
+		p.proxyMux = mux
+	})
+	return p.proxyMux
+}
+
+// handleProgress 轻量实时进度接口（纯内存原子快照，零 SQLite 查询与宿主 RPC，供运行期高频轮询）。
+func (p *Plugin) handleProgress(w http.ResponseWriter, _ *http.Request) {
+	var active map[string]core.ProgressSnapshot
+	if mgr := p.getManager(); mgr != nil {
+		active = mgr.ActiveSnapshots()
+	} else {
+		active = map[string]core.ProgressSnapshot{}
+	}
+	writeOK(w, map[string]any{
+		"active_count": len(active),
+		"active":       active,
+	})
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -72,9 +96,11 @@ func decodeBody(r *http.Request, dst any) error {
 func (p *Plugin) handlePing(w http.ResponseWriter, _ *http.Request) {
 	m := p.Manifest()
 	writeOK(w, map[string]any{
-		"ok":      true,
-		"plugin":  m.ID,
-		"version": m.Version,
+		"ok":            true,
+		"plugin":        m.ID,
+		"version":       m.Version,
+		"migrating":     p.migrating.Load(),
+		"migrate_error": p.getMigrateErr(),
 	})
 }
 
@@ -104,11 +130,9 @@ func (p *Plugin) handleOverview(w http.ResponseWriter, r *http.Request) {
 
 	var hostDirs []pluginsdk.DirectoryMapping
 	var conflicts []NativeConflict
-	if host := p.getHost(); host != nil {
-		if dirs, err := host.ListDirectories(ctx); err == nil {
-			hostDirs = dirs
-			conflicts = CheckHostDirConflicts(cfg.Tasks, dirs)
-		}
+	if dirs, err := p.getCachedHostDirectories(ctx); err == nil {
+		hostDirs = dirs
+		conflicts = CheckHostDirConflicts(cfg.Tasks, dirs)
 	}
 
 	var gdStatus any
@@ -156,16 +180,26 @@ func (p *Plugin) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"host_dir_count": len(hostDirs),
 		"event_sync":     cfg.EventSync,
 		"media_refresh":  cfg.MediaRefresh,
+		"migrating":      p.migrating.Load(),
+		"migrate_error":  p.getMigrateErr(),
 	})
 }
 
 func (p *Plugin) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
 	cfg := p.getConfig()
-	cfg.GDrive.ClientSecretInput = ""
+	stripConfigSecrets(&cfg)
 	writeOK(w, cfg)
 }
 
 func (p *Plugin) handlePutConfig(w http.ResponseWriter, r *http.Request) {
+	if p.migrating.Load() {
+		writeErr(w, http.StatusServiceUnavailable, "数据库正在后台执行无损迁移，请稍候再修改配置")
+		return
+	}
+	if mErr := p.getMigrateErr(); mErr != "" {
+		writeErr(w, http.StatusInternalServerError, "数据库迁移失败，已阻断配置写入: "+mErr)
+		return
+	}
 	var next config.Config
 	if err := decodeBody(r, &next); err != nil {
 		writeErr(w, http.StatusBadRequest, "配置 JSON 解析失败: "+err.Error())
@@ -176,7 +210,7 @@ func (p *Plugin) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	saved := p.getConfig()
-	saved.GDrive.ClientSecretInput = ""
+	stripConfigSecrets(&saved)
 	writeOK(w, saved, "配置已保存并热生效")
 }
 
@@ -444,7 +478,7 @@ func (p *Plugin) handleGDriveImportCredentials(w http.ResponseWriter, r *http.Re
 		return
 	}
 	saved := p.getConfig()
-	saved.GDrive.ClientSecretInput = ""
+	stripConfigSecrets(&saved)
 	var gdStatus any
 	var authURL string
 	if gd := p.getGDriveProvider(); gd != nil {
@@ -521,4 +555,116 @@ func (p *Plugin) handleGDriveTestMapping(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeOK(w, res, "路径解析成功")
+}
+
+func (p *Plugin) handleTestRclone(w http.ResponseWriter, r *http.Request) {
+	rc := p.getRcloneProvider()
+	if rc == nil {
+		writeErr(w, http.StatusServiceUnavailable, "rclone RC 模块未就绪")
+		return
+	}
+	var req struct {
+		RemoteName string `json:"remote_name"`
+		RemotePath string `json:"remote_path"`
+	}
+	_ = decodeBody(r, &req)
+	ver, err := rc.Ping(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	remotes, _ := rc.ListRemotes(r.Context())
+	resp := map[string]any{
+		"version": ver,
+		"remotes": remotes,
+	}
+	msg := "rclone RC 连接成功"
+	if ver != "" {
+		msg += " (" + ver + ")"
+	}
+	if rn := strings.TrimSpace(req.RemoteName); rn != "" {
+		cnt, mErr := rc.TestMapping(r.Context(), rn, req.RemotePath)
+		if mErr != nil {
+			writeErr(w, http.StatusBadRequest, mErr.Error())
+			return
+		}
+		resp["entry_count"] = cnt
+		msg = "映射目录可读（含 " + strconv.Itoa(cnt) + " 个直属条目）"
+	}
+	writeOK(w, resp, msg)
+}
+
+func (p *Plugin) handleTestOpenList(w http.ResponseWriter, r *http.Request) {
+	ol := p.getOpenListProvider()
+	if ol == nil {
+		writeErr(w, http.StatusServiceUnavailable, "OpenList 模块未就绪")
+		return
+	}
+	var req struct {
+		RemotePath string `json:"remote_path"`
+	}
+	_ = decodeBody(r, &req)
+	user, err := ol.Ping(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	resp := map[string]any{
+		"username": user,
+	}
+	msg := "OpenList 连接成功"
+	if user != "" {
+		msg += "（用户: " + user + "）"
+	}
+	if req.RemotePath != "" {
+		cnt, prov, mErr := ol.TestMapping(r.Context(), req.RemotePath)
+		if mErr != nil {
+			writeErr(w, http.StatusBadRequest, mErr.Error())
+			return
+		}
+		resp["entry_count"] = cnt
+		resp["provider"] = prov
+		msg = "映射目录可读（含 " + strconv.Itoa(cnt) + " 个条目"
+		if prov != "" {
+			msg += " · " + prov
+		}
+		msg += "）"
+	}
+	writeOK(w, resp, msg)
+}
+
+func (p *Plugin) handleTestCloudDrive2(w http.ResponseWriter, r *http.Request) {
+	cd2 := p.getCloudDrive2Provider()
+	if cd2 == nil {
+		writeErr(w, http.StatusServiceUnavailable, "CloudDrive2 模块未就绪")
+		return
+	}
+	var req struct {
+		RemotePath string `json:"remote_path"`
+	}
+	_ = decodeBody(r, &req)
+	info, err := cd2.Ping(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	resp := map[string]any{
+		"is_login":     info.IsLogin,
+		"user_name":    info.UserName,
+		"system_ready": info.SystemReady,
+	}
+	msg := "CloudDrive2 gRPC 连接成功"
+	if info.UserName != "" {
+		msg += "（用户: " + info.UserName + "）"
+	}
+	if req.RemotePath != "" {
+		cnt, mErr := cd2.TestMapping(r.Context(), req.RemotePath)
+		if mErr != nil {
+			writeErr(w, http.StatusBadRequest, mErr.Error())
+			return
+		}
+		resp["entry_count"] = cnt
+		msg = "映射目录可读（含 " + strconv.Itoa(cnt) + " 个直属条目）"
+	}
+	writeOK(w, resp, msg)
 }

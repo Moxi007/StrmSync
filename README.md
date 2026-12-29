@@ -15,7 +15,7 @@
 
 ## 安装与启用
 
-1. 从 Releases 下载对应架构（如 `StrmSync-1.0.0-linux-amd64.tar.gz`）的插件包，在 MoviePilot-Neo-Go **插件 → 本地上传安装**（或添加自定义 `registry.json` 插件源）。
+1. 从 Releases 下载对应架构（如 `StrmSync-1.1.0-linux-amd64.tar.gz`）的插件包，在 MoviePilot-Neo-Go **插件 → 本地上传安装**（或添加自定义 `registry.json` 插件源）。
 2. 在插件详情页确认授权清单，并在侧边栏编辑中开启 **STRM 同步** 入口。
 3. 挂载说明：如使用 `local` 模式扫描挂载盘，请确保 MoviePilot 容器已挂载对应源目录与 STRM 输出目录（且输出目录勿与 MP 原生 115/139 STRM 目录重叠）。
 

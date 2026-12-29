@@ -33,8 +33,11 @@ type ScanSummary struct {
 	DriveID         string // GDrive 共享盘 ID（个人盘为空）
 	FolderID        string // GDrive 监控根文件夹 ID
 	NextChangeToken string // GDrive 增量游标（仅 GDrive 模式有效）
-	ScannedEntries  int64
-	ListErrors      int64 // 目录列举或网络错误数（>0 时核心引擎自动熔断跳过 GC）
+	ScannedEntries      int64
+	ListErrors          int64 // 目录列举或网络错误数（>0 时核心引擎自动熔断跳过 GC）
+	DuplicateCollisions int64 // 远端同目录重名/同基名碰撞跳过数（已按确定性规则保留唯一胜出者，仅告警不阻断 GC 与游标）
+	// CommitFolders 由数据源提供、核心引擎在双池/索引提交/GC 全部成功后才执行的目录映射提交回调（与 ChangeToken 共享同一成功屏障）。
+	CommitFolders func(ctx context.Context) error
 }
 
 // Provider 定义统一的数据源流式扫描接口（LocalFS / GDrive 均实现此接口）。
@@ -50,7 +53,25 @@ type MetadataDownloader interface {
 	DownloadFile(ctx context.Context, fileID string, w io.Writer) error
 }
 
+// MetadataEmitProvider 可选接口：标识数据源在 SyncMetadata=true 时已在单遍扫描中直接产出 IsMetadata=true 条目，
+// 核心引擎可跳过冗余的目录二次 ReadDir。
+type MetadataEmitProvider interface {
+	EmitsMetadata() bool
+}
+
+// DirBatch 表示同一目录下的批量扫描条目（供支持目录级批量产出的 Provider 复用）。
+type DirBatch struct {
+	RelDir  string
+	Entries []Entry
+}
+
+// BatchProvider 可选批量扫描接口（为后续 rclone RC / OpenList / CD2 直连 Provider 预留，不破坏现有 Provider 兼容）。
+type BatchProvider interface {
+	ScanBatches(ctx context.Context, task *config.TaskConfig, emit func(DirBatch) error) (ScanSummary, error)
+}
+
 type dryRunCtxKey struct{}
+type deferredFolderCommitCtxKey struct{}
 
 // WithDryRun 在扫描上下文中标记本次运行为演练模式（禁止数据源写入本地持久化状态）。
 func WithDryRun(ctx context.Context, dryRun bool) context.Context {
@@ -66,5 +87,19 @@ func IsDryRun(ctx context.Context) bool {
 		return false
 	}
 	v, _ := ctx.Value(dryRunCtxKey{}).(bool)
+	return v
+}
+
+// WithDeferredFolderCommit 指示数据源延迟提交目录映射（挂到 ScanSummary.CommitFolders，由核心引擎在成功屏障后统一提交）。
+func WithDeferredFolderCommit(ctx context.Context) context.Context {
+	return context.WithValue(ctx, deferredFolderCommitCtxKey{}, true)
+}
+
+// IsDeferredFolderCommit 判断调用方是否要求延迟提交目录映射。
+func IsDeferredFolderCommit(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(deferredFolderCommitCtxKey{}).(bool)
 	return v
 }

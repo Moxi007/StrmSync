@@ -19,6 +19,7 @@ import {
   RefreshCw,
   RotateCcw,
   ScrollText,
+  Server,
   Square,
   Trash2,
   Zap,
@@ -36,6 +37,7 @@ import {
   historyStatusLabel,
   isGDriveAuthorized,
   scanModeLabel,
+  sourceTypeLabel,
   triggerLabel,
   truncate,
 } from '../utils'
@@ -178,7 +180,10 @@ function TaskCard({
   const running = Boolean(active && (active.running || active.task_id))
   const busy = Boolean(busyAction)
   const disabled = !task.enabled
-  const isGDrive = task.source_type === 'gdrive'
+  const sourceType = (task.source_type || 'local').toLowerCase()
+  const isGDrive = sourceType === 'gdrive'
+  const isLocal = sourceType === 'local'
+  const metadataLabel = isLocal && task.metadata_mode === 'symlink' ? '软链' : '复制'
   const lastStatus = task.last_run ? historyStatusLabel(task.last_run.status) : null
   const [menuOpen, setMenuOpen] = useState(false)
   const [menuAlignLeft, setMenuAlignLeft] = useState(false)
@@ -214,15 +219,17 @@ function TaskCard({
           <h2 className="ss-task-name">{task.name || '未命名任务'}</h2>
           <span className={`ss-badge ${task.enabled ? 'ss-badge--ok' : ''}`}>{task.enabled ? '已启用' : '已停用'}</span>
           <span className="ss-badge ss-badge--accent">
-            {isGDrive ? <Cloud size={11} /> : <HardDrive size={11} />}
-            {isGDrive ? 'GDrive' : '挂载盘'}
+            {isGDrive ? (
+              <Cloud size={11} />
+            ) : isLocal ? (
+              <HardDrive size={11} />
+            ) : (
+              <Server size={11} />
+            )}
+            {sourceTypeLabel(sourceType)}
           </span>
           <span className="ss-badge">{task.mode === 'url' ? 'URL 模式' : '本地路径'}</span>
-          {task.sync_metadata ? (
-            <span className="ss-badge">
-              伴生 · {isGDrive ? '复制' : task.metadata_mode === 'symlink' ? '软链' : '复制'}
-            </span>
-          ) : null}
+          {task.sync_metadata ? <span className="ss-badge">伴生 · {metadataLabel}</span> : null}
           {running ? (
             <span className="ss-badge ss-badge--accent">
               <Loader2 size={11} className="ss-spin" />
@@ -573,7 +580,7 @@ export default function TasksTab({
         config={config}
         refreshing={refreshing}
         onRefresh={() => void handleRefresh()}
-        onOpenLogs={() => bridge.openLogModal({ scope: 'plugin:StrmSync' })}
+        onOpenLogs={() => bridge.openLogModal()}
         onNewTask={onNewTask}
       />
 
@@ -599,7 +606,7 @@ export default function TasksTab({
         <section className="ss-surface ss-empty">
           <FolderSync size={30} className="ss-empty-icon" />
           <h3 className="ss-empty-title">还没有同步任务</h3>
-          <p className="ss-empty-desc">创建第一条任务，将挂载盘或 Google Drive 的媒体目录生成为 STRM 索引。</p>
+          <p className="ss-empty-desc">创建第一条任务，将挂载盘、Google Drive 或直连数据源的媒体目录生成为 STRM 索引。</p>
           <button type="button" className="ss-btn ss-btn--primary" onClick={onNewTask}>
             <Plus size={15} />
             新增任务

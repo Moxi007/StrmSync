@@ -17,7 +17,7 @@ export interface TaskConfig {
   id: string
   name: string
   enabled: boolean
-  source_type: 'local' | 'gdrive' | string
+  source_type: 'local' | 'gdrive' | 'rclone' | 'openlist' | 'clouddrive2' | string
   src: string
   dst: string
   mode: 'local' | 'url' | string
@@ -80,6 +80,80 @@ export interface GDriveConfig {
   root_mappings: GDriveRootMapping[]
 }
 
+export interface RcloneRootMapping {
+  id: string
+  name: string
+  local_path: string
+  remote_name: string
+  remote_path: string
+}
+
+export interface RcloneConfig {
+  enabled: boolean
+  endpoint?: string
+  username?: string
+  has_password?: boolean
+  /** 仅写入入参；GET /config 永远不返回明文 */
+  password?: string
+  serve_enabled: boolean
+  fast_list: boolean
+  parallel_workers: number
+  request_timeout_sec: number
+  max_retries: number
+  root_mappings: RcloneRootMapping[]
+}
+
+export interface OpenListRootMapping {
+  id: string
+  name: string
+  local_path: string
+  remote_path: string
+}
+
+export interface OpenListConfig {
+  enabled: boolean
+  endpoint?: string
+  auth_type?: 'token' | 'password'
+  username?: string
+  has_password?: boolean
+  /** 仅写入入参；GET /config 永远不返回明文 */
+  password?: string
+  has_token?: boolean
+  /** 仅写入入参；GET /config 永远不返回明文 */
+  token?: string
+  refresh_cache: boolean
+  per_page: number
+  parallel_workers: number
+  request_timeout_sec: number
+  max_retries: number
+  root_mappings: OpenListRootMapping[]
+}
+
+export interface CloudDrive2RootMapping {
+  id: string
+  name: string
+  local_path: string
+  remote_path: string
+}
+
+export interface CloudDrive2Config {
+  enabled: boolean
+  endpoint?: string
+  auth_type?: 'token' | 'password'
+  username?: string
+  has_password?: boolean
+  /** 仅写入入参；GET /config 永远不返回明文 */
+  password?: string
+  has_token?: boolean
+  /** 仅写入入参；GET /config 永远不返回明文 */
+  token?: string
+  force_refresh: boolean
+  parallel_workers: number
+  request_timeout_sec: number
+  max_retries: number
+  root_mappings: CloudDrive2RootMapping[]
+}
+
 export interface Config {
   enabled: boolean
   workers: number
@@ -88,6 +162,9 @@ export interface Config {
   media_refresh: MediaRefreshConfig
   notify: NotifyConfig
   gdrive: GDriveConfig
+  rclone?: RcloneConfig
+  openlist?: OpenListConfig
+  clouddrive2?: CloudDrive2Config
   tasks: TaskConfig[]
 }
 
@@ -105,6 +182,11 @@ export interface ProgressSnapshot {
   metadata_synced: number
   errors: number
   current_file?: string
+}
+
+export interface ProgressResponse {
+  active_count: number
+  active: Record<string, ProgressSnapshot>
 }
 
 export interface GDriveState {

@@ -23,6 +23,7 @@ import {
   errText,
   joinList,
   parseList,
+  sourceTypeLabel,
 } from '../utils'
 import { Field, Modal, SettingRow, Switch } from './ui'
 
@@ -47,6 +48,8 @@ const CRON_PRESETS: Array<{ label: string; expr: string }> = [
   { label: '每天 03:00', expr: '0 3 * * *' },
   { label: '每周日 03:00', expr: '0 3 * * 0' },
 ]
+
+const SOURCE_TYPES = ['local', 'gdrive', 'rclone', 'openlist', 'clouddrive2']
 
 export default function TaskModal({
   bridge,
@@ -81,7 +84,13 @@ export default function TaskModal({
   const [saving, setSaving] = useState(false)
   const [formError, setFormError] = useState('')
 
-  const isGDrive = draft.source_type === 'gdrive'
+  const sourceType = (draft.source_type || 'local').toLowerCase()
+  const isLocal = sourceType === 'local'
+  const isGDrive = sourceType === 'gdrive'
+  const isRclone = sourceType === 'rclone'
+  const isOpenList = sourceType === 'openlist'
+  const isCloudDrive2 = sourceType === 'clouddrive2'
+  const isDirect = isRclone || isOpenList || isCloudDrive2
   const isUrlMode = draft.mode === 'url'
 
   useEffect(() => {
@@ -122,8 +131,57 @@ export default function TaskModal({
     [config.gdrive],
   )
 
+  const directRootMappings = useMemo(() => {
+    if (isRclone) {
+      return (config.rclone?.root_mappings || [])
+        .filter((rm) => rm.local_path)
+        .map((rm, idx) => ({
+          key: rm.id || `${rm.local_path}-${idx}`,
+          local_path: rm.local_path,
+          label: `${rm.name || rm.local_path} · ${rm.remote_name || '未填 remote'}:${rm.remote_path || '/'}`,
+        }))
+    }
+    if (isOpenList) {
+      return (config.openlist?.root_mappings || [])
+        .filter((rm) => rm.local_path)
+        .map((rm, idx) => ({
+          key: rm.id || `${rm.local_path}-${idx}`,
+          local_path: rm.local_path,
+          label: `${rm.name || rm.local_path} · ${rm.remote_path || '/'}`,
+        }))
+    }
+    if (isCloudDrive2) {
+      return (config.clouddrive2?.root_mappings || [])
+        .filter((rm) => rm.local_path)
+        .map((rm, idx) => ({
+          key: rm.id || `${rm.local_path}-${idx}`,
+          local_path: rm.local_path,
+          label: `${rm.name || rm.local_path} · ${rm.remote_path || '/'}`,
+        }))
+    }
+    return []
+  }, [config.rclone, config.openlist, config.clouddrive2, isRclone, isOpenList, isCloudDrive2])
+
+  const directProviderEnabled = isRclone
+    ? Boolean(config.rclone?.enabled)
+    : isOpenList
+      ? Boolean(config.openlist?.enabled)
+      : isCloudDrive2
+        ? Boolean(config.clouddrive2?.enabled)
+        : true
+
   const patch = (updates: Partial<TaskConfig>) => {
     setDraft((prev) => ({ ...prev, ...updates }))
+  }
+
+  const handleSourceTypeChange = (next: string) => {
+    patch({
+      source_type: next,
+      metadata_mode: next === 'local' ? draft.metadata_mode || 'copy' : 'copy',
+      follow_symlinks: next === 'local' ? draft.follow_symlinks : false,
+      gdrive_scan_mode: next === 'gdrive' ? draft.gdrive_scan_mode || 'auto' : 'auto',
+    })
+    setSrcCheck(null)
   }
 
   const patchGc = (updates: Partial<TaskConfig['gc']>) => {
@@ -215,6 +273,7 @@ export default function TaskModal({
 
     const payload: TaskConfig = {
       ...draft,
+      source_type: sourceType,
       name: draft.name.trim(),
       src: draft.src.trim(),
       dst: draft.dst.trim(),
@@ -223,11 +282,11 @@ export default function TaskModal({
       extensions: parseList(extensionsText),
       exclude_keywords: parseList(excludeText),
       min_file_size: minFileSize.trim(),
-      follow_symlinks: draft.source_type === 'local' ? draft.follow_symlinks : false,
+      follow_symlinks: isLocal ? draft.follow_symlinks : false,
       schedule: schedule.trim(),
-      gdrive_scan_mode: draft.source_type === 'gdrive' ? draft.gdrive_scan_mode || 'auto' : 'auto',
+      gdrive_scan_mode: isGDrive ? draft.gdrive_scan_mode || 'auto' : 'auto',
       metadata_extensions: parseList(metaExtText),
-      metadata_mode: draft.source_type === 'local' ? draft.metadata_mode || 'copy' : 'copy',
+      metadata_mode: isLocal ? draft.metadata_mode || 'copy' : 'copy',
       metadata_blacklist: parseList(metaBlacklistText),
       gc: {
         ...draft.gc,
@@ -297,31 +356,21 @@ export default function TaskModal({
             />
           </Field>
           <Field label="数据源类型">
-            <div className="ss-choice-group" role="group" aria-label="数据源类型">
-              <button
-                type="button"
-                className={`ss-choice${!isGDrive ? ' is-active' : ''}`}
-                onClick={() =>
-                  patch({ source_type: 'local', metadata_mode: draft.metadata_mode || 'copy' })
-                }
-              >
-                挂载盘 (local)
-              </button>
-              <button
-                type="button"
-                className={`ss-choice${isGDrive ? ' is-active' : ''}`}
-                onClick={() =>
-                  patch({
-                    source_type: 'gdrive',
-                    metadata_mode: 'copy',
-                    follow_symlinks: false,
-                    gdrive_scan_mode: draft.gdrive_scan_mode || 'auto',
-                  })
-                }
-              >
-                Google Drive (gdrive)
-              </button>
-            </div>
+            <select
+              className="ss-select"
+              value={sourceType}
+              onChange={(e) => handleSourceTypeChange(e.target.value)}
+              aria-label="数据源类型"
+            >
+              {!SOURCE_TYPES.includes(sourceType) ? (
+                <option value={sourceType}>{sourceType || '未知类型'}</option>
+              ) : null}
+              <option value="local">挂载盘（local）</option>
+              <option value="gdrive">Google Drive（gdrive）</option>
+              <option value="rclone">rclone RC（rclone）</option>
+              <option value="openlist">OpenList / AList（openlist）</option>
+              <option value="clouddrive2">CloudDrive2 gRPC（clouddrive2）</option>
+            </select>
           </Field>
         </div>
         <SettingRow
@@ -334,11 +383,23 @@ export default function TaskModal({
       <section className="ss-form-section">
         <h4 className="ss-form-section-title">路径</h4>
         <Field
-          label={isGDrive ? '源目录（本地虚拟映射路径 src）' : '源目录（src）'}
+          label={
+            isGDrive
+              ? '源目录（本地虚拟映射路径 src）'
+              : isDirect
+                ? `源目录（${sourceTypeLabel(sourceType)} 虚拟映射路径 src）`
+                : '源目录（src）'
+          }
           hint={
             isGDrive
               ? '需能在 root_mappings.local_path 中匹配到对应 Google Drive 文件夹'
-              : '容器内可读取的挂载盘路径，不能与输出目录相同或嵌套'
+              : isRclone
+                ? '需能在 rclone 根路径映射的 local_path 中匹配到对应 remote 路径'
+                : isOpenList
+                  ? '需能在 OpenList 根路径映射的 local_path 中匹配到对应远端路径'
+                  : isCloudDrive2
+                    ? '需能在 CloudDrive2 根路径映射的 local_path 中匹配到对应远端路径'
+                    : '容器内可读取的挂载盘路径，不能与输出目录相同或嵌套'
           }
         >
           <div className="ss-input-row">
@@ -349,9 +410,19 @@ export default function TaskModal({
                 patch({ src: e.target.value })
                 setSrcCheck(null)
               }}
-              placeholder={isGDrive ? '/strm/gdrive/media' : '/media/movies'}
+              placeholder={
+                isGDrive
+                  ? '/strm/gdrive/media'
+                  : isRclone
+                    ? '/strm/rclone/media'
+                    : isOpenList
+                      ? '/strm/openlist/media'
+                      : isCloudDrive2
+                        ? '/strm/clouddrive2/media'
+                        : '/media/movies'
+              }
             />
-            {!isGDrive ? (
+            {isLocal ? (
               <button
                 type="button"
                 className="ss-btn ss-btn--secondary ss-btn--sm"
@@ -367,6 +438,9 @@ export default function TaskModal({
               </button>
             ) : null}
           </div>
+          {isDirect && !directProviderEnabled ? (
+            <span className="ss-hint">该直连源尚未在「直连源」页启用，任务执行前请先配置并启用</span>
+          ) : null}
           {isGDrive ? (
             <select
               className="ss-select"
@@ -388,7 +462,30 @@ export default function TaskModal({
                 </option>
               ))}
             </select>
-          ) : (
+          ) : isDirect ? (
+            <select
+              className="ss-select"
+              value=""
+              disabled={directRootMappings.length === 0}
+              onChange={(e) => {
+                if (!e.target.value) return
+                patch({ src: e.target.value })
+                setSrcCheck(null)
+              }}
+              aria-label="从根路径映射快捷填入源目录"
+            >
+              <option value="">
+                {directRootMappings.length === 0
+                  ? `尚未配置 ${sourceTypeLabel(sourceType)} 根路径映射`
+                  : '从根路径映射快捷填入…'}
+              </option>
+              {directRootMappings.map((rm) => (
+                <option key={rm.key} value={rm.local_path}>
+                  {rm.label}
+                </option>
+              ))}
+            </select>
+          ) : isLocal ? (
             <select
               className="ss-select"
               value=""
@@ -409,7 +506,7 @@ export default function TaskModal({
                 </option>
               ))}
             </select>
-          )}
+          ) : null}
           {renderCheck(srcCheck)}
         </Field>
 
@@ -559,7 +656,7 @@ export default function TaskModal({
                 <option value="full">每次全量 BFS</option>
               </select>
             </Field>
-          ) : (
+          ) : isLocal ? (
             <SettingRow
               title="跟随符号链接（follow_symlinks）"
               description="扫描时跟随目录内的符号链接"
@@ -571,7 +668,7 @@ export default function TaskModal({
                 />
               }
             />
-          )}
+          ) : null}
         </div>
         <Field
           label="Cron 计划（标准 5 段：分 时 日 月 周）"
@@ -629,7 +726,7 @@ export default function TaskModal({
                   placeholder=".nfo, .jpg, .srt"
                 />
               </Field>
-              {!isGDrive ? (
+              {isLocal ? (
                 <Field label="伴生写入方式">
                   <select
                     className="ss-select"

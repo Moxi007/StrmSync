@@ -95,6 +95,17 @@ export function triggerLabel(raw?: string): string {
   }
 }
 
+export function sourceTypeLabel(raw?: string): string {
+  switch ((raw || '').toLowerCase()) {
+    case 'local': return '挂载盘'
+    case 'gdrive': return 'GDrive'
+    case 'rclone': return 'rclone RC'
+    case 'openlist': return 'OpenList'
+    case 'clouddrive2': return 'CloudDrive2'
+    default: return raw || '未知'
+  }
+}
+
 export function scanModeLabel(raw?: string): string {
   switch ((raw || '').toLowerCase()) {
     case 'full': return '全量'

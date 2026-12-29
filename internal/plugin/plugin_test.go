@@ -3,6 +3,7 @@ package plugin
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -19,7 +21,10 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk/conformance"
 	"github.com/Moxi007/StrmSync/internal/config"
+	"github.com/Moxi007/StrmSync/internal/core"
+	"github.com/Moxi007/StrmSync/internal/source"
 	"github.com/Moxi007/StrmSync/internal/store"
+	_ "modernc.org/sqlite"
 )
 
 func configToMap(t *testing.T, cfg config.Config) map[string]any {
@@ -1338,5 +1343,515 @@ func TestSendHostNotifyAlwaysUsesPluginMType(t *testing.T) {
 		if req.MType != "Plugin" {
 			t.Fatalf("第 %d 条通知 MType 应为 Plugin，实际为 %q (title=%q)", i+1, req.MType, req.Title)
 		}
+	}
+}
+
+type blockingProgressProvider struct {
+	release chan struct{}
+}
+
+func (p *blockingProgressProvider) Name() string { return config.SourceTypeLocal }
+
+func (p *blockingProgressProvider) Scan(ctx context.Context, _ *config.TaskConfig, _ func(source.Entry) error) (source.ScanSummary, error) {
+	select {
+	case <-p.release:
+		return source.ScanSummary{FullScan: true, ScanMode: "full"}, nil
+	case <-ctx.Done():
+		return source.ScanSummary{}, ctx.Err()
+	}
+}
+
+func TestHTTPProxyProgressEndpoint(t *testing.T) {
+	cfg := config.Default()
+	cfg.Enabled = true
+	cfg.EventSync.OnTransferComplete = false
+	cfg.MediaRefresh.Enabled = false
+	p := newTestPlugin(t, cfg, startMockHost(t, nil))
+
+	resp := decodeAPI(t, doProxy(p, http.MethodGet, "/progress", nil), http.StatusOK)
+	data, ok := resp["data"].(map[string]any)
+	if !ok {
+		t.Fatalf("/progress 响应 data 结构错误: %v", resp)
+	}
+	if data["active_count"] != float64(0) {
+		t.Fatalf("空闲时 active_count 应为 0: %v", data)
+	}
+	activeMap, ok := data["active"].(map[string]any)
+	if !ok || len(activeMap) != 0 {
+		t.Fatalf("空闲时 active 应为空映射: %v", data)
+	}
+
+	mgr := p.getManager()
+	if mgr == nil {
+		t.Fatal("同步引擎未初始化")
+	}
+	nextCfg := p.getConfig()
+	nextCfg.Tasks = []config.TaskConfig{{
+		ID: "task-progress", Name: "进度任务", Enabled: true, SourceType: config.SourceTypeLocal,
+		Src: t.TempDir(), Dst: filepath.Join(t.TempDir(), "strm"), Mode: config.ModeLocal,
+		Extensions: []string{".mkv"},
+	}}
+	nextCfg.Normalize()
+	mgr.UpdateConfig(nextCfg)
+	prov := &blockingProgressProvider{release: make(chan struct{})}
+	mgr.RegisterProvider(prov)
+
+	snap, err := mgr.StartTaskAsync("task-progress", core.RunOptions{Trigger: "manual"})
+	if err != nil {
+		t.Fatalf("启动异步任务失败: %v", err)
+	}
+	if snap.TaskID != "task-progress" || !snap.Running {
+		t.Fatalf("启动快照异常: %+v", snap)
+	}
+
+	resp = decodeAPI(t, doProxy(p, http.MethodGet, "/progress", nil), http.StatusOK)
+	data = resp["data"].(map[string]any)
+	if data["active_count"] != float64(1) {
+		t.Fatalf("运行中 active_count 应为 1: %v", data)
+	}
+	activeMap, ok = data["active"].(map[string]any)
+	if !ok || len(activeMap) != 1 {
+		t.Fatalf("运行中 active 应包含 1 个任务: %v", data)
+	}
+	entry, ok := activeMap["task-progress"].(map[string]any)
+	if !ok || entry["running"] != true || entry["task_id"] != "task-progress" || entry["task_name"] != "进度任务" {
+		t.Fatalf("active 映射内容错误: %v", activeMap)
+	}
+
+	close(prov.release)
+	waitCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = mgr.StopTaskAndWait(waitCtx, "task-progress")
+}
+
+func TestCatchupTransfersSingleKVSetPerPage(t *testing.T) {
+	ctx := context.Background()
+	src := t.TempDir()
+	dst := filepath.Join(t.TempDir(), "strm")
+	for _, name := range []string{"a.mkv", "b.mkv", "c.mkv", "d.mkv", "e.mkv"} {
+		if err := os.WriteFile(filepath.Join(src, name), []byte("v-"+name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dir, err := os.MkdirTemp("", "strmsync-kvset-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(dir, "host.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	historyItems := []pluginsdk.TransferHistoryEntry{
+		{ID: 101, DestStorage: "local", DestPath: filepath.Join(src, "a.mkv"), Status: true},
+		{ID: 102, DestStorage: "local", DestPath: filepath.Join(src, "b.mkv"), Status: true},
+		{ID: 103, DestStorage: "local", DestPath: filepath.Join(src, "c.mkv"), Status: true},
+	}
+	kvSetCount := 0
+	savedCursor := int64(100)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/host/v1/directories", func(w http.ResponseWriter, r *http.Request) {
+		writeHostJSON(w, http.StatusOK, map[string]any{"directories": []any{}})
+	})
+	mux.HandleFunc("/host/v1/kv/", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			writeHostJSON(w, http.StatusOK, map[string]any{"found": true, "value": 100})
+		case http.MethodPut:
+			var body struct {
+				Value int64 `json:"value"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				writeHostJSON(w, http.StatusBadRequest, map[string]any{"success": false})
+				return
+			}
+			mu.Lock()
+			kvSetCount++
+			savedCursor = body.Value
+			mu.Unlock()
+			writeHostJSON(w, http.StatusOK, map[string]any{"success": true})
+		default:
+			writeHostJSON(w, http.StatusOK, map[string]any{"success": true})
+		}
+	})
+	mux.HandleFunc("/host/v1/transfer/history", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("page") == "1" && q.Get("count") == "1" {
+			mu.Lock()
+			latest := historyItems[len(historyItems)-1]
+			total := len(historyItems)
+			mu.Unlock()
+			writeHostJSON(w, http.StatusOK, pluginsdk.TransferHistoryPage{
+				Items: []pluginsdk.TransferHistoryEntry{latest}, Total: total, Page: 1, Count: 1,
+			})
+			return
+		}
+		since, _ := strconv.ParseInt(q.Get("since_id"), 10, 64)
+		mu.Lock()
+		var out []pluginsdk.TransferHistoryEntry
+		for _, it := range historyItems {
+			if it.ID > since {
+				out = append(out, it)
+			}
+		}
+		mu.Unlock()
+		writeHostJSON(w, http.StatusOK, pluginsdk.TransferHistoryPage{Items: out})
+	})
+	mux.HandleFunc("/host/v1/", func(w http.ResponseWriter, r *http.Request) {
+		writeHostJSON(w, http.StatusOK, map[string]any{"success": true})
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = os.RemoveAll(dir)
+	})
+	host := pluginsdk.NewHostClient(sock, "host-token")
+
+	cfg := config.Default()
+	cfg.Enabled = true
+	cfg.EventSync.OnTransferComplete = false // 禁用 Init 异步补拉，测试中显式调用
+	cfg.MediaRefresh.Enabled = false
+	cfg.Tasks = []config.TaskConfig{{
+		ID: "task-kvset", Name: "KVSet", Enabled: true, SourceType: config.SourceTypeLocal,
+		Src: src, Dst: dst, Mode: config.ModeLocal, Extensions: []string{".mkv"},
+	}}
+	p := newTestPlugin(t, cfg, host)
+	if p.lastTransferID != 100 || !p.cursorInitialized {
+		t.Fatalf("Init 应从 KV 载入已初始化游标 100: id=%d init=%v", p.lastTransferID, p.cursorInitialized)
+	}
+	activeCfg := p.getConfig()
+	activeCfg.EventSync.OnTransferComplete = true
+	p.mu.Lock()
+	p.cfg = activeCfg
+	p.mu.Unlock()
+	mu.Lock()
+	kvSetCount = 0
+	mu.Unlock()
+
+	// 3 条全部成功的补拉页：仅 1 次 /host/v1/kv/ 写操作
+	if n := p.catchupTransfers(ctx); n != 3 {
+		t.Fatalf("补拉应处理 3 条成功记录，实际 %d", n)
+	}
+	mu.Lock()
+	sets := kvSetCount
+	cursor := savedCursor
+	mu.Unlock()
+	if sets != 1 {
+		t.Fatalf("3 条全部成功的补拉页仅应调用 1 次 KVSet，实际 %d 次", sets)
+	}
+	if cursor != 103 || p.lastTransferID != 103 {
+		t.Fatalf("连续成功后游标应一次写至 103: kv=%d mem=%d", cursor, p.lastTransferID)
+	}
+	for _, name := range []string{"a", "b", "c"} {
+		if _, err := os.Stat(filepath.Join(dst, name+".strm")); err != nil {
+			t.Fatalf("成功记录 %s 应生成 STRM: %v", name, err)
+		}
+	}
+
+	// 中间失败：104 成功、105 文件缺失失败、106 成功 -> 仅写 1 次失败前最高连续成功 ID 104
+	mu.Lock()
+	historyItems = append(historyItems,
+		pluginsdk.TransferHistoryEntry{ID: 104, DestStorage: "local", DestPath: filepath.Join(src, "d.mkv"), Status: true},
+		pluginsdk.TransferHistoryEntry{ID: 105, DestStorage: "local", DestPath: filepath.Join(src, "missing.mkv"), Status: true},
+		pluginsdk.TransferHistoryEntry{ID: 106, DestStorage: "local", DestPath: filepath.Join(src, "e.mkv"), Status: true},
+	)
+	mu.Unlock()
+	if n := p.catchupTransfers(ctx); n != 1 {
+		t.Fatalf("遇到失败记录应停止推进，仅处理 104 共 1 条，实际 %d", n)
+	}
+	mu.Lock()
+	sets = kvSetCount
+	cursor = savedCursor
+	mu.Unlock()
+	if sets != 2 {
+		t.Fatalf("中间失败页应仅新增 1 次 KVSet（累计 2），实际 %d 次", sets)
+	}
+	if cursor != 104 || p.lastTransferID != 104 {
+		t.Fatalf("中间失败时游标应写至失败前最高连续成功 ID 104: kv=%d mem=%d", cursor, p.lastTransferID)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "e.strm")); !os.IsNotExist(err) {
+		t.Fatalf("失败后不得越过并处理 106: %v", err)
+	}
+}
+
+func TestDirectProvidersConfigSecretsHotReloadAndTestEndpoints(t *testing.T) {
+	ctx := context.Background()
+
+	// 本地模拟 rclone RC 与 OpenList 服务端
+	rcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, pass, ok := r.BasicAuth()
+		if !ok || u != "rc-user" || pass != " rc-pass-1 " {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/core/version":
+			_, _ = w.Write([]byte(`{"version":"v1.68.0"}`))
+		case "/config/listremotes":
+			_, _ = w.Write([]byte(`{"remotes":["gd:","115:"]}`))
+		case "/operations/fsinfo":
+			_, _ = w.Write([]byte(`{"Name":"gd"}`))
+		case "/operations/list":
+			var body struct {
+				Remote string `json:"remote"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.Remote != "Media " {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write([]byte(`{"list":[{"Path":"a.mkv","Name":"a.mkv","Size":100,"IsDir":false}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer rcSrv.Close()
+
+	olSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "ol-secret-tok" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"code":401,"message":"unauthorized"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/me":
+			_, _ = w.Write([]byte(`{"code":200,"message":"success","data":{"username":"admin"}}`))
+		case "/api/fs/list":
+			_, _ = w.Write([]byte(`{"code":200,"message":"success","data":{"content":[{"name":"a.mkv","size":100,"is_dir":false}],"total":1,"provider":"115Open"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer olSrv.Close()
+
+	var savedHostRaw []byte
+	var hostMu sync.Mutex
+	hostDir, err := os.MkdirTemp("/tmp", "strmsync-direct-host-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(hostDir, "host.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		_ = os.RemoveAll(hostDir)
+		t.Fatal(err)
+	}
+	hostSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/host/v1/storage/directories" {
+			writeHostJSON(w, http.StatusOK, map[string]any{"items": []any{}})
+			return
+		}
+		if r.URL.Path == "/host/v1/config" && r.Method == http.MethodPut {
+			raw, _ := io.ReadAll(r.Body)
+			hostMu.Lock()
+			savedHostRaw = raw
+			hostMu.Unlock()
+			writeHostJSON(w, http.StatusOK, map[string]any{"success": true})
+			return
+		}
+		writeHostJSON(w, http.StatusOK, map[string]any{"success": true})
+	})}
+	go func() { _ = hostSrv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = hostSrv.Close()
+		_ = os.RemoveAll(hostDir)
+	})
+	host := pluginsdk.NewHostClient(sock, "host-token")
+
+	p := newTestPlugin(t, config.Default(), host)
+
+	// 1. 通过 PUT /config 保存 rclone + openlist + clouddrive2 凭据与配置
+	nextCfg := p.getConfig()
+	nextCfg.Rclone = config.RcloneConfig{
+		Enabled:       true,
+		Endpoint:      rcSrv.URL,
+		Username:      "rc-user",
+		PasswordInput: " rc-pass-1 ",
+		FastList:      true,
+		RootMappings:  []config.RcloneRootMapping{{LocalPath: "/rc/gd", RemoteName: "gd", RemotePath: "/Media "}},
+	}
+	nextCfg.OpenList = config.OpenListConfig{
+		Enabled:      true,
+		Endpoint:     olSrv.URL,
+		AuthType:     config.DirectAuthTypeToken,
+		TokenInput:   "ol-secret-tok",
+		RootMappings: []config.OpenListRootMapping{{LocalPath: "/ol/115", RemotePath: "/115"}},
+	}
+	nextCfg.CloudDrive2 = config.CloudDrive2Config{
+		Enabled:    true,
+		Endpoint:   "http://127.0.0.1:19798",
+		AuthType:   config.DirectAuthTypeToken,
+		TokenInput: "cd2-secret-tok",
+	}
+
+	body, _ := json.Marshal(nextCfg)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/config", bytes.NewReader(body))
+	p.ServeProxyHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /config 失败: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	for _, secret := range []string{"rc-pass-1", "ol-secret-tok", "cd2-secret-tok"} {
+		if strings.Contains(rec.Body.String(), secret) {
+			t.Fatalf("PUT /config 响应泄露了明文凭据 %q: %s", secret, rec.Body.String())
+		}
+		if strings.Contains(string(savedHostRaw), secret) {
+			t.Fatalf("宿主 ConfigSave 泄露了明文凭据 %q: %s", secret, string(savedHostRaw))
+		}
+	}
+
+	// GET /config 应展示 has_password / has_token 为 true 且不回显明文
+	getRec := httptest.NewRecorder()
+	p.ServeProxyHTTP(getRec, httptest.NewRequest(http.MethodGet, "/config", nil))
+	if !strings.Contains(getRec.Body.String(), `"has_password":true`) || !strings.Contains(getRec.Body.String(), `"has_token":true`) {
+		t.Fatalf("GET /config 缺少 has_password/has_token 标志: %s", getRec.Body.String())
+	}
+
+	// 2. 测试 POST /providers/rclone/test 与 /providers/openlist/test
+	rcTestRec := httptest.NewRecorder()
+	p.ServeProxyHTTP(rcTestRec, httptest.NewRequest(http.MethodPost, "/providers/rclone/test", strings.NewReader(`{"remote_name":"gd","remote_path":"/Media "}`)))
+	if rcTestRec.Code != http.StatusOK || !strings.Contains(rcTestRec.Body.String(), `"v1.68.0"`) || !strings.Contains(rcTestRec.Body.String(), `"entry_count":1`) {
+		t.Fatalf("POST /providers/rclone/test 失败: code=%d body=%s", rcTestRec.Code, rcTestRec.Body.String())
+	}
+
+	olTestRec := httptest.NewRecorder()
+	p.ServeProxyHTTP(olTestRec, httptest.NewRequest(http.MethodPost, "/providers/openlist/test", strings.NewReader(`{"remote_path":"/115"}`)))
+	if olTestRec.Code != http.StatusOK || !strings.Contains(olTestRec.Body.String(), `"admin"`) || !strings.Contains(olTestRec.Body.String(), `"115Open"`) {
+		t.Fatalf("POST /providers/openlist/test 失败: code=%d body=%s", olTestRec.Code, olTestRec.Body.String())
+	}
+
+	// 3. 再次保存配置且密码/令牌留空，原有凭据必须保留
+	nextCfg2 := p.getConfig()
+	nextCfg2.Rclone.FastList = false
+	body2, _ := json.Marshal(nextCfg2)
+	rec2 := httptest.NewRecorder()
+	p.ServeProxyHTTP(rec2, httptest.NewRequest(http.MethodPut, "/config", bytes.NewReader(body2)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("二次 PUT /config 失败: code=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	rcTestRec2 := httptest.NewRecorder()
+	p.ServeProxyHTTP(rcTestRec2, httptest.NewRequest(http.MethodPost, "/providers/rclone/test", strings.NewReader(`{}`)))
+	if rcTestRec2.Code != http.StatusOK {
+		t.Fatalf("留空密码保存后 rclone 凭据应完好保留，测试失败: code=%d body=%s", rcTestRec2.Code, rcTestRec2.Body.String())
+	}
+
+	// 4. PUT /config 传入含 ".." 的未规范化远端路径必须在 Normalize 折叠前被拒绝（HTTP 400）
+	badCfg := p.getConfig()
+	badCfg.Rclone.RootMappings = []config.RcloneRootMapping{{LocalPath: "/rc/gd", RemoteName: "gd", RemotePath: "/safe/../private"}}
+	badBody, _ := json.Marshal(badCfg)
+	badRec := httptest.NewRecorder()
+	p.ServeProxyHTTP(badRec, httptest.NewRequest(http.MethodPut, "/config", bytes.NewReader(badBody)))
+	if badRec.Code != http.StatusBadRequest || !strings.Contains(badRec.Body.String(), "..") {
+		t.Fatalf("含 '..' 的远端路径必须在 Normalize 前被拒绝: code=%d body=%s", badRec.Code, badRec.Body.String())
+	}
+
+	// 5. 插件 Init 收到含 '..' 危险路径的宿主配置时，必须在 Normalize 折叠前 fail-closed 拒绝加载
+	pBad := New()
+	_, initErr := pBad.Init(ctx, host, pluginsdk.InitRequest{
+		PluginID:         "StrmSync",
+		StorageNamespace: "StrmSync",
+		DataDir:          filepath.Join(t.TempDir(), "bad-init"),
+		TempDir:          t.TempDir(),
+		Config: map[string]any{
+			"enabled": true,
+			"rclone": map[string]any{
+				"enabled":  true,
+				"endpoint": "http://127.0.0.1:5572",
+				"root_mappings": []map[string]any{
+					{"local_path": "/rc/gd", "remote_name": "gd", "remote_path": "/safe/../private"},
+				},
+			},
+			"tasks": []map[string]any{
+				{"name": "BadInit", "enabled": true, "source_type": "local", "src": "/media", "dst": "/safe/../etc"},
+			},
+		},
+	})
+	if initErr == nil || !strings.Contains(initErr.Error(), "..") {
+		t.Fatalf("Init 收到含 '..' 的宿主配置必须 fail-closed 拒绝加载: %v", initErr)
+	}
+	_ = ctx
+}
+
+func TestInitBackgroundSlowMigrationV2ToV3(t *testing.T) {
+	origThreshold := store.SlowMigrationRowThreshold
+	store.SlowMigrationRowThreshold = 1
+	t.Cleanup(func() { store.SlowMigrationRowThreshold = origThreshold })
+
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, "strmsync.db")
+
+	raw, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2DDL := `
+CREATE TABLE file_index (
+	record_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+	task_id       TEXT NOT NULL,
+	src_path      TEXT NOT NULL,
+	strm_path     TEXT NOT NULL,
+	strm_key      TEXT NOT NULL DEFAULT '',
+	file_id       TEXT NOT NULL DEFAULT '',
+	file_size     INTEGER NOT NULL DEFAULT 0,
+	mod_time      INTEGER NOT NULL DEFAULT 0,
+	last_seen     INTEGER NOT NULL DEFAULT 0,
+	miss_count    INTEGER NOT NULL DEFAULT 0,
+	updated_at    INTEGER NOT NULL DEFAULT 0,
+	seen_rev      INTEGER NOT NULL DEFAULT 0,
+	strm_size     INTEGER NOT NULL DEFAULT 0,
+	strm_mtime_ns INTEGER NOT NULL DEFAULT 0,
+	content_hash  INTEGER NOT NULL DEFAULT 0,
+	gc_status     TEXT NOT NULL DEFAULT 'active',
+	gc_error      TEXT NOT NULL DEFAULT '',
+	UNIQUE (task_id, src_path)
+);
+CREATE INDEX idx_file_index_task_strm     ON file_index (task_id, strm_path) WHERE gc_status = 'active';
+CREATE INDEX idx_file_index_task_strm_key ON file_index (task_id, strm_key) WHERE gc_status = 'active';
+INSERT INTO file_index (task_id, src_path, strm_path, strm_key, file_id) VALUES
+	('t1', '/src/a.mkv', '/dst/a.strm', '/dst/a.strm', 'f1'),
+	('t1', '/src/b.mkv', '/dst/b.strm', '/dst/b.strm', 'f2');
+PRAGMA user_version = 2;
+`
+	if _, err := raw.ExecContext(ctx, v2DDL); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	_ = raw.Close()
+
+	p := New()
+	resp, err := p.Init(ctx, nil, pluginsdk.InitRequest{
+		PluginID:         "StrmSyncTest",
+		StorageNamespace: "StrmSyncTest",
+		DataDir:          dataDir,
+		TempDir:          t.TempDir(),
+		Config:           map[string]any{"enabled": true},
+	})
+	if err != nil || !resp.OK {
+		t.Fatalf("大型存量库后台迁移 Init 应快速成功: resp=%+v err=%v", resp, err)
+	}
+	t.Cleanup(func() { _ = p.Stop(context.Background()) })
+
+	// 轮询等待后台迁移完成并就绪
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if !p.migrating.Load() && p.getStore() != nil && p.getManager() != nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if p.migrating.Load() || p.getMigrateErr() != "" || p.getStore() == nil || p.getManager() == nil {
+		t.Fatalf("后台迁移未按期就绪: migrating=%v err=%q store=%v mgr=%v", p.migrating.Load(), p.getMigrateErr(), p.getStore(), p.getManager())
+	}
+	rec, err := p.getStore().GetFile(ctx, "t1", "/src/a.mkv")
+	if err != nil || rec == nil || rec.FileID != "f1" {
+		t.Fatalf("后台迁移后数据应完整可读: rec=%+v err=%v", rec, err)
 	}
 }

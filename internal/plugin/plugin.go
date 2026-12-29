@@ -5,18 +5,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 	"github.com/Moxi007/StrmSync/internal/config"
 	"github.com/Moxi007/StrmSync/internal/core"
 	"github.com/Moxi007/StrmSync/internal/refresher"
+	"github.com/Moxi007/StrmSync/internal/source/clouddrive2"
 	"github.com/Moxi007/StrmSync/internal/source/gdrive"
 	"github.com/Moxi007/StrmSync/internal/source/localfs"
+	"github.com/Moxi007/StrmSync/internal/source/openlist"
+	"github.com/Moxi007/StrmSync/internal/source/rclone"
 	"github.com/Moxi007/StrmSync/internal/store"
 )
 
@@ -42,10 +47,22 @@ type Plugin struct {
 	refresher         *refresher.Debouncer
 	manager           *core.Manager
 	gdriveProvider    *gdrive.Provider
+	rcloneProvider    *rclone.Provider
+	openlistProvider  *openlist.Provider
+	cd2Provider       *clouddrive2.Provider
 	lastTransferID    int64
 	cursorInitialized bool
+	migrating         atomic.Bool
+	migrateErr        string
 	log               *pluginsdk.Logger
 	startedAt         time.Time
+
+	proxyMuxOnce sync.Once
+	proxyMux     *http.ServeMux
+
+	hostDirsMu    sync.RWMutex
+	hostDirsCache []pluginsdk.DirectoryMapping
+	hostDirsAt    time.Time
 }
 
 var (
@@ -79,7 +96,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		APIVersion:       pluginsdk.CurrentAPIVersion,
 		ID:               "StrmSync",
 		Name:             "多源 STRM 同步",
-		Version:          "1.0.0",
+		Version:          "1.1.0",
 		Runtime:          pluginsdk.RuntimeBinary,
 		Binary:           "strmsync",
 		StorageNamespace: "StrmSync",
@@ -98,7 +115,10 @@ func (p *Plugin) Init(ctx context.Context, host *pluginsdk.HostClient, req plugi
 		return nil, fmt.Errorf("准备插件数据目录失败: %w", err)
 	}
 
-	cfg := config.FromMap(req.Config)
+	cfg, err := config.FromMapStrict(req.Config)
+	if err != nil {
+		return nil, fmt.Errorf("初始化配置安全校验失败，已拒绝加载: %w", err)
+	}
 	secrets := config.NewSecretStore(dataDir)
 	cfg = p.applySeedConfigIfPresent(ctx, host, dataDir, secrets, cfg)
 	clientSecret, err := secrets.LoadGDriveClientSecret()
@@ -109,42 +129,41 @@ func (p *Plugin) Init(ctx context.Context, host *pluginsdk.HostClient, req plugi
 	if err != nil {
 		p.log.Log("WARN", "读取 GDrive 服务账号文件失败", map[string]any{"error": err.Error()})
 	}
+	remoteSec, err := secrets.LoadRemoteSecrets()
+	if err != nil {
+		p.log.Log("WARN", "读取直连数据源凭据文件失败", map[string]any{"error": err.Error()})
+	}
 	cfg.GDrive.HasClientSecret = clientSecret != ""
 	cfg.GDrive.HasServiceAccount = len(saJSON) > 0
 	if email := gdrive.ExtractServiceAccountEmail(saJSON); email != "" {
 		cfg.GDrive.ServiceAccountEmail = email
 	}
+	cfg.Rclone.HasPassword = remoteSec.RclonePassword != ""
+	cfg.OpenList.HasPassword = remoteSec.OpenListPassword != ""
+	cfg.OpenList.HasToken = remoteSec.OpenListToken != ""
+	cfg.CloudDrive2.HasPassword = remoteSec.CloudDrive2Password != ""
+	cfg.CloudDrive2.HasToken = remoteSec.CloudDrive2Token != ""
+	stripConfigSecrets(&cfg)
 
 	dbPath := filepath.Join(dataDir, "strmsync.db")
-	st, err := store.Open(ctx, dbPath)
+	needsSlowMigration, err := store.NeedsSlowMigration(ctx, dbPath)
 	if err != nil {
-		return nil, fmt.Errorf("打开插件状态库失败: %w", err)
+		return nil, fmt.Errorf("检查插件状态库版本失败: %w", err)
 	}
-
-	var refClient refresher.RefreshClient
-	if host != nil {
-		refClient = host
-	}
-	ref := refresher.New(refClient, cfg.MediaRefresh, p.log)
-
-	localProv := localfs.NewProvider(p.log)
-	gdProv := gdrive.NewProvider(buildGDriveConfig(cfg.GDrive, clientSecret, saJSON), secrets.GDriveTokenPath(), st, p.log)
-
-	mgr := core.NewManager(cfg, st, ref, p.log)
-	mgr.RegisterProvider(localProv)
-	mgr.RegisterProvider(gdProv)
-	mgr.SetConflictCheckFunc(p.checkTaskConflictAgainstHost)
-	mgr.SetNotifyFunc(p.sendHostNotify)
 
 	var savedCursor int64
 	cursorInit := false
+	var pendingRefreshDirs []string
 	if host != nil {
 		if found, kErr := host.KVGet(ctx, kvKeyLastTransferID, &savedCursor); kErr == nil && found {
 			cursorInit = true
 		}
+		if found, kErr := host.KVGet(ctx, kvKeyPendingRefreshDirs, &pendingRefreshDirs); kErr == nil && found && len(pendingRefreshDirs) > 0 {
+			_ = host.KVSet(ctx, kvKeyPendingRefreshDirs, []string{})
+		}
 	}
 
-	// 先取消旧后台异步补拉并等待其退出，避免旧实例并发写回新状态
+	// 先取消旧后台异步任务/迁移并等待其退出，同时回收旧实例连接，保证数据库迁移前 100% 单连接独占
 	p.mu.Lock()
 	oldBgCancel := p.bgCancel
 	p.bgCancel = nil
@@ -155,6 +174,148 @@ func (p *Plugin) Init(ctx context.Context, host *pluginsdk.HostClient, req plugi
 	p.bgWG.Wait()
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
+
+	buildRuntime := func(st *store.Store) (*refresher.Debouncer, *core.Manager, *gdrive.Provider, *rclone.Provider, *openlist.Provider, *clouddrive2.Provider) {
+		var refClient refresher.RefreshClient
+		if host != nil {
+			refClient = host
+		}
+		ref := refresher.New(refClient, cfg.MediaRefresh, p.log)
+		localProv := localfs.NewProvider(p.log)
+		gdProv := gdrive.NewProvider(buildGDriveConfig(cfg.GDrive, clientSecret, saJSON), secrets.GDriveTokenPath(), st, p.log)
+		rcProv := rclone.NewProvider(buildRcloneConfig(cfg.Rclone, remoteSec.RclonePassword), p.log)
+		olProv := openlist.NewProvider(buildOpenListConfig(cfg.OpenList, remoteSec.OpenListPassword, remoteSec.OpenListToken), p.log)
+		cd2Prov := clouddrive2.NewProvider(buildCloudDrive2Config(cfg.CloudDrive2, remoteSec.CloudDrive2Password, remoteSec.CloudDrive2Token), p.log)
+
+		mgr := core.NewManager(cfg, st, ref, p.log)
+		mgr.SetTempDir(strings.TrimSpace(req.TempDir))
+		mgr.RegisterProvider(localProv)
+		mgr.RegisterProvider(gdProv)
+		mgr.RegisterProvider(rcProv)
+		mgr.RegisterProvider(olProv)
+		mgr.RegisterProvider(cd2Prov)
+		mgr.SetConflictCheckFunc(p.checkTaskConflictAgainstHost)
+		mgr.SetNotifyFunc(p.sendHostNotify)
+		return ref, mgr, gdProv, rcProv, olProv, cd2Prov
+	}
+
+	teardownOld := func(oldMgr *core.Manager, oldRef *refresher.Debouncer, oldStore *store.Store) {
+		if oldMgr != nil {
+			oldMgr.StopAll()
+		}
+		if oldRef != nil {
+			flushCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			rem := oldRef.CloseWithFlush(flushCtx)
+			cancel()
+			if len(rem) > 0 {
+				pendingRefreshDirs = append(pendingRefreshDirs, rem...)
+			}
+		}
+		if oldStore != nil {
+			_ = oldStore.Close()
+		}
+	}
+
+	if needsSlowMigration {
+		// 大型存量库（>5000 行）在后台长生命周期协程内单连接独占迁移，确保 Init 在 <50ms 内完成宿主 5 秒握手，
+		// 迁移期间 store/manager 均保持 nil（fail-closed 拒绝写配置与扫描任务）。
+		p.eventMu.Lock()
+		p.mu.Lock()
+		oldMgr := p.manager
+		oldRef := p.refresher
+		oldStore := p.store
+		p.bgCancel = bgCancel
+		p.host = host
+		p.dataDir = dataDir
+		p.tempDir = strings.TrimSpace(req.TempDir)
+		p.cfg = cfg
+		p.secrets = secrets
+		p.store = nil
+		p.refresher = nil
+		p.manager = nil
+		p.gdriveProvider = nil
+		p.rcloneProvider = nil
+		p.openlistProvider = nil
+		p.cd2Provider = nil
+		p.lastTransferID = savedCursor
+		p.cursorInitialized = cursorInit
+		p.migrateErr = ""
+		p.migrating.Store(true)
+		p.mu.Unlock()
+		p.eventMu.Unlock()
+
+		teardownOld(oldMgr, oldRef, oldStore)
+
+		p.log.Log("INFO", "检测到存量大型状态库，已转入后台执行无损迁移（迁移完成前自动阻断写入与扫描）", map[string]any{
+			"db_path": dbPath,
+			"tasks":   len(cfg.Tasks),
+		})
+
+		p.bgWG.Add(1)
+		go func() {
+			defer p.bgWG.Done()
+			migStart := time.Now()
+			st, mErr := store.Open(bgCtx, dbPath)
+			if mErr != nil {
+				p.mu.Lock()
+				p.migrateErr = mErr.Error()
+				p.migrating.Store(false)
+				p.mu.Unlock()
+				p.log.Log("ERROR", "后台数据库迁移失败，已维持拒绝服务保护存量数据", map[string]any{"error": mErr.Error()})
+				return
+			}
+			ref, mgr, gdProv, rcProv, olProv, cd2Prov := buildRuntime(st)
+			if len(pendingRefreshDirs) > 0 {
+				ref.RequeueDirs(pendingRefreshDirs)
+			}
+			p.eventMu.Lock()
+			p.mu.Lock()
+			if bgCtx.Err() != nil {
+				p.migrating.Store(false)
+				p.mu.Unlock()
+				p.eventMu.Unlock()
+				_ = st.Close()
+				return
+			}
+			p.store = st
+			p.refresher = ref
+			p.manager = mgr
+			p.gdriveProvider = gdProv
+			p.rcloneProvider = rcProv
+			p.openlistProvider = olProv
+			p.cd2Provider = cd2Prov
+			p.migrateErr = ""
+			p.migrating.Store(false)
+			p.mu.Unlock()
+			p.eventMu.Unlock()
+
+			p.log.Log("INFO", "后台数据库无损迁移完成，插件已就绪", map[string]any{
+				"duration_ms": time.Since(migStart).Milliseconds(),
+				"tasks":       len(cfg.Tasks),
+			})
+			if host != nil && cfg.Enabled && cfg.EventSync.OnTransferComplete {
+				cCtx, cancel := context.WithTimeout(bgCtx, 20*time.Second)
+				defer cancel()
+				p.catchupTransfers(cCtx)
+			}
+		}()
+
+		enabled, nav, crons := p.RuntimeStatus(ctx)
+		return &pluginsdk.InitResponse{
+			OK:         true,
+			Enabled:    enabled,
+			SidebarNav: nav,
+			CronJobs:   crons,
+		}, nil
+	}
+
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		bgCancel()
+		return nil, fmt.Errorf("打开插件状态库失败: %w", err)
+	}
+
+	ref, mgr, gdProv, rcProv, olProv, cd2Prov := buildRuntime(st)
 
 	p.eventMu.Lock()
 	p.mu.Lock()
@@ -171,21 +332,19 @@ func (p *Plugin) Init(ctx context.Context, host *pluginsdk.HostClient, req plugi
 	p.refresher = ref
 	p.manager = mgr
 	p.gdriveProvider = gdProv
+	p.rcloneProvider = rcProv
+	p.openlistProvider = olProv
+	p.cd2Provider = cd2Prov
 	p.lastTransferID = savedCursor
 	p.cursorInitialized = cursorInit
+	p.migrateErr = ""
+	p.migrating.Store(false)
 	p.mu.Unlock()
 	p.eventMu.Unlock()
 
-	if oldMgr != nil {
-		oldMgr.StopAll()
-	}
-	if oldRef != nil {
-		flushCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		_ = oldRef.CloseWithFlush(flushCtx)
-		cancel()
-	}
-	if oldStore != nil {
-		_ = oldStore.Close()
+	teardownOld(oldMgr, oldRef, oldStore)
+	if len(pendingRefreshDirs) > 0 {
+		ref.RequeueDirs(pendingRefreshDirs)
 	}
 
 	// 启动后异步执行一次轻量游标补拉（避免阻塞 Init 5 秒握手超时），受 bgCtx 与 bgWG 生命周期管控
@@ -240,8 +399,18 @@ func (p *Plugin) Stop(ctx context.Context) error {
 	}
 	if ref != nil {
 		flushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		_ = ref.CloseWithFlush(flushCtx)
+		rem := ref.CloseWithFlush(flushCtx)
 		cancel()
+		if len(rem) > 0 {
+			p.log.Log("WARN", "插件关闭前仍有未确认完成的媒体服刷新目录，已尝试暂存待下次启动补刷", map[string]any{
+				"remaining_dirs": rem,
+			})
+			if host := p.getHost(); host != nil {
+				saveCtx, saveCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = host.KVSet(saveCtx, kvKeyPendingRefreshDirs, rem)
+				saveCancel()
+			}
+		}
 	}
 	if st != nil {
 		_ = st.Close()
@@ -354,6 +523,7 @@ func (p *Plugin) OnPluginDataReset(ctx context.Context, req pluginsdk.PluginData
 	p.cursorInitialized = false
 	host := p.host
 	p.mu.Unlock()
+	p.invalidateHostDirsCache()
 	if host != nil {
 		_ = host.KVDelete(ctx, kvKeyLastTransferID)
 	}
@@ -428,6 +598,12 @@ func (p *Plugin) getManager() *core.Manager {
 	return p.manager
 }
 
+func (p *Plugin) getMigrateErr() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.migrateErr
+}
+
 func (p *Plugin) getStore() *store.Store {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -440,11 +616,41 @@ func (p *Plugin) getGDriveProvider() *gdrive.Provider {
 	return p.gdriveProvider
 }
 
+func (p *Plugin) getRcloneProvider() *rclone.Provider {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.rcloneProvider
+}
+
+func (p *Plugin) getOpenListProvider() *openlist.Provider {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.openlistProvider
+}
+
+func (p *Plugin) getCloudDrive2Provider() *clouddrive2.Provider {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.cd2Provider
+}
+
+func stripConfigSecrets(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	cfg.GDrive.ClientSecretInput = ""
+	cfg.Rclone.PasswordInput = ""
+	cfg.OpenList.PasswordInput = ""
+	cfg.OpenList.TokenInput = ""
+	cfg.CloudDrive2.PasswordInput = ""
+	cfg.CloudDrive2.TokenInput = ""
+}
+
 func (p *Plugin) applyNewConfig(ctx context.Context, next config.Config) error {
 	p.cfgOpMu.Lock()
 	defer p.cfgOpMu.Unlock()
 
-	next.Normalize()
+	// Validate 内部先校验原始路径（防 ".." 被 Clean 折叠），再执行 Normalize
 	if err := next.Validate(); err != nil {
 		return err
 	}
@@ -474,6 +680,9 @@ func (p *Plugin) applyNewConfig(ctx context.Context, next config.Config) error {
 	st := p.store
 	ref := p.refresher
 	gdProv := p.gdriveProvider
+	rcProv := p.rcloneProvider
+	olProv := p.openlistProvider
+	cd2Prov := p.cd2Provider
 	p.mu.RUnlock()
 
 	// 识别被删除或核心路径/数据源已变更的任务：先阻塞并等待在途任务退出，防止旧任务继续写索引。
@@ -500,22 +709,53 @@ func (p *Plugin) applyNewConfig(ctx context.Context, next config.Config) error {
 		}
 	}
 
-	// 准备密钥变更（先读取旧值，用于任何后续失败时精确回滚，绝不在 ConfigSave 失败前破坏本地状态）
+	// 准备密钥变更（先读取旧值，用于任何后续失败时精确回滚；直连凭据仅判空不裁剪首尾空格）
 	newSecretInput := strings.TrimSpace(next.GDrive.ClientSecretInput)
+	rcPassInput := next.Rclone.PasswordInput
+	olPassInput := next.OpenList.PasswordInput
+	olTokenInput := next.OpenList.TokenInput
+	cd2PassInput := next.CloudDrive2.PasswordInput
+	cd2TokenInput := next.CloudDrive2.TokenInput
+
 	var prevSecret string
 	var saJSON []byte
+	var prevRemoteSec config.RemoteSecrets
 	if secrets != nil {
 		prevSecret, _ = secrets.LoadGDriveClientSecret()
 		saJSON, _ = secrets.LoadGDriveServiceAccount()
+		prevRemoteSec, _ = secrets.LoadRemoteSecrets()
 	}
 	finalSecret := prevSecret
 	if newSecretInput != "" {
 		finalSecret = newSecretInput
 	}
+	nextRemoteSec := prevRemoteSec
+	if rcPassInput != "" {
+		nextRemoteSec.RclonePassword = rcPassInput
+	}
+	if olPassInput != "" {
+		nextRemoteSec.OpenListPassword = olPassInput
+	}
+	if olTokenInput != "" {
+		nextRemoteSec.OpenListToken = olTokenInput
+	}
+	if cd2PassInput != "" {
+		nextRemoteSec.CloudDrive2Password = cd2PassInput
+	}
+	if cd2TokenInput != "" {
+		nextRemoteSec.CloudDrive2Token = cd2TokenInput
+	}
+	remoteSecChanged := nextRemoteSec != prevRemoteSec
+
 	next.GDrive.HasClientSecret = finalSecret != ""
-	next.GDrive.ClientSecretInput = ""
 	next.GDrive.HasServiceAccount = len(saJSON) > 0
 	next.GDrive.ServiceAccountEmail = gdrive.ExtractServiceAccountEmail(saJSON)
+	next.Rclone.HasPassword = nextRemoteSec.RclonePassword != ""
+	next.OpenList.HasPassword = nextRemoteSec.OpenListPassword != ""
+	next.OpenList.HasToken = nextRemoteSec.OpenListToken != ""
+	next.CloudDrive2.HasPassword = nextRemoteSec.CloudDrive2Password != ""
+	next.CloudDrive2.HasToken = nextRemoteSec.CloudDrive2Token != ""
+	stripConfigSecrets(&next)
 
 	// 1. 先持久化配置到宿主；若失败，本地密钥与 SQLite 均保持原样零破坏。
 	if host != nil {
@@ -539,12 +779,25 @@ func (p *Plugin) applyNewConfig(ctx context.Context, next config.Config) error {
 			_ = secrets.DeleteGDriveClientSecret()
 		}
 	}
+	rollbackRemoteSec := func() {
+		if secrets == nil || !remoteSecChanged {
+			return
+		}
+		_ = secrets.SaveRemoteSecrets(prevRemoteSec)
+	}
 
-	// 2. 落盘新 GDrive client_secret；失败时回滚宿主配置。
+	// 2. 落盘新 GDrive client_secret 与直连数据源凭据；失败时按逆序精确回滚。
 	if secrets != nil && newSecretInput != "" {
 		if err := secrets.SaveGDriveClientSecret(newSecretInput); err != nil {
 			rollbackHost()
 			return fmt.Errorf("保存 GDrive 密钥失败: %w", err)
+		}
+	}
+	if secrets != nil && remoteSecChanged {
+		if err := secrets.SaveRemoteSecrets(nextRemoteSec); err != nil {
+			rollbackSecret()
+			rollbackHost()
+			return fmt.Errorf("保存直连数据源凭据失败: %w", err)
 		}
 	}
 
@@ -560,6 +813,7 @@ func (p *Plugin) applyNewConfig(ctx context.Context, next config.Config) error {
 			cleanErr = cleanFn()
 		}
 		if cleanErr != nil {
+			rollbackRemoteSec()
 			rollbackSecret()
 			rollbackHost()
 			return fmt.Errorf("清理任务旧索引状态失败，配置已回滚: %w", cleanErr)
@@ -569,6 +823,7 @@ func (p *Plugin) applyNewConfig(ctx context.Context, next config.Config) error {
 	p.mu.Lock()
 	p.cfg = next.Clone()
 	p.mu.Unlock()
+	p.invalidateHostDirsCache()
 
 	if mgr != nil {
 		mgr.UpdateConfig(next)
@@ -583,6 +838,15 @@ func (p *Plugin) applyNewConfig(ctx context.Context, next config.Config) error {
 			_ = gdProv.RevokeAuth()
 		}
 		gdProv.UpdateConfig(buildGDriveConfig(next.GDrive, finalSecret, saJSON))
+	}
+	if rcProv != nil {
+		rcProv.UpdateConfig(buildRcloneConfig(next.Rclone, nextRemoteSec.RclonePassword))
+	}
+	if olProv != nil {
+		olProv.UpdateConfig(buildOpenListConfig(next.OpenList, nextRemoteSec.OpenListPassword, nextRemoteSec.OpenListToken))
+	}
+	if cd2Prov != nil {
+		cd2Prov.UpdateConfig(buildCloudDrive2Config(next.CloudDrive2, nextRemoteSec.CloudDrive2Password, nextRemoteSec.CloudDrive2Token))
 	}
 	return nil
 }
@@ -676,6 +940,54 @@ func buildGDriveConfig(cfg config.GDriveConfig, clientSecret string, saJSON []by
 	}
 }
 
+func buildRcloneConfig(cfg config.RcloneConfig, password string) rclone.Config {
+	return rclone.Config{
+		Enabled:           cfg.Enabled,
+		Endpoint:          cfg.Endpoint,
+		Username:          cfg.Username,
+		Password:          password,
+		ServeEnabled:      cfg.ServeEnabled,
+		FastList:          cfg.FastList,
+		ParallelWorkers:   cfg.ParallelWorkers,
+		RequestTimeoutSec: cfg.RequestTimeoutSec,
+		MaxRetries:        cfg.MaxRetries,
+		RootMappings:      append([]config.RcloneRootMapping(nil), cfg.RootMappings...),
+	}
+}
+
+func buildOpenListConfig(cfg config.OpenListConfig, password, token string) openlist.Config {
+	return openlist.Config{
+		Enabled:           cfg.Enabled,
+		Endpoint:          cfg.Endpoint,
+		AuthType:          cfg.AuthType,
+		Username:          cfg.Username,
+		Password:          password,
+		Token:             token,
+		RefreshCache:      cfg.RefreshCache,
+		PerPage:           cfg.PerPage,
+		ParallelWorkers:   cfg.ParallelWorkers,
+		RequestTimeoutSec: cfg.RequestTimeoutSec,
+		MaxRetries:        cfg.MaxRetries,
+		RootMappings:      append([]config.OpenListRootMapping(nil), cfg.RootMappings...),
+	}
+}
+
+func buildCloudDrive2Config(cfg config.CloudDrive2Config, password, token string) clouddrive2.Config {
+	return clouddrive2.Config{
+		Enabled:           cfg.Enabled,
+		Endpoint:          cfg.Endpoint,
+		AuthType:          cfg.AuthType,
+		Username:          cfg.Username,
+		Password:          password,
+		Token:             token,
+		ForceRefresh:      cfg.ForceRefresh,
+		ParallelWorkers:   cfg.ParallelWorkers,
+		RequestTimeoutSec: cfg.RequestTimeoutSec,
+		MaxRetries:        cfg.MaxRetries,
+		RootMappings:      append([]config.CloudDrive2RootMapping(nil), cfg.RootMappings...),
+	}
+}
+
 // applySeedConfigIfPresent 在插件数据目录存在一次性迁移文件 seed_config.json 时，
 // 通过官方 HostClient.ConfigSave 与隔离 SecretStore 导入 Google Drive 凭据、全局并发或任务列表，成功后立即删除源文件。
 func (p *Plugin) applySeedConfigIfPresent(
@@ -751,7 +1063,6 @@ func (p *Plugin) applySeedConfigIfPresent(
 		}
 	}
 
-	next.Normalize()
 	if err := next.Validate(); err != nil {
 		p.log.Log("WARN", "一次性迁移配置校验失败，已跳过", map[string]any{"error": err.Error()})
 		return cfg

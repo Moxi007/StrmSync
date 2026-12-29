@@ -3,9 +3,12 @@ package localfs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Moxi007/StrmSync/internal/config"
 	"github.com/Moxi007/StrmSync/internal/source"
@@ -203,5 +206,193 @@ func TestScanRootErrorsAndEmitError(t *testing.T) {
 	}
 	if _, err := p.Scan(context.Background(), task, nil); err == nil {
 		t.Fatal("nil emit 应返回错误")
+	}
+}
+
+func TestScanMetadataSinglePass(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "Movies", "Film.mkv"), 2048, "film")
+	writeFile(t, filepath.Join(root, "Movies", "Film.srt"), 100, "sub")
+	writeFile(t, filepath.Join(root, "Movies", "poster.jpg"), 120, "jpg")
+	writeFile(t, filepath.Join(root, "Movies", "sample.nfo"), 90, "nfo")
+	writeFile(t, filepath.Join(root, "Movies", "Film.sample.srt"), 80, "sub")
+	writeFile(t, filepath.Join(root, "Movies", "readme.txt"), 100, "txt")
+	writeFile(t, filepath.Join(root, "Show", "Ep1.mp4"), 4096, "ep")
+	writeFile(t, filepath.Join(root, "Show", "Ep1.en.srt"), 88, "sub")
+
+	task := &config.TaskConfig{
+		ID:                 "t-meta",
+		Name:               "meta",
+		Enabled:            true,
+		SourceType:         config.SourceTypeLocal,
+		Src:                root,
+		Dst:                filepath.Join(t.TempDir(), "dst"),
+		Mode:               config.ModeLocal,
+		Extensions:         []string{".mkv", ".mp4"},
+		MinFileSize:        "1KB",
+		SyncMetadata:       true,
+		MetadataExtensions: []string{".srt", ".jpg", ".nfo"},
+		MetadataBlacklist:  []string{"Sample"},
+	}
+	p := NewProvider(nil)
+	var _ source.MetadataEmitProvider = p
+	if !p.EmitsMetadata() {
+		t.Fatal("EmitsMetadata() 应为 true")
+	}
+
+	entries := make(map[string]source.Entry)
+	summary, err := p.Scan(context.Background(), task, func(e source.Entry) error {
+		if _, dup := entries[e.RelPath]; dup {
+			t.Fatalf("重复产出条目: %s", e.RelPath)
+		}
+		entries[e.RelPath] = e
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Scan 失败: %v", err)
+	}
+	wantMeta := map[string]bool{
+		"Movies/Film.srt":   true,
+		"Movies/poster.jpg": true,
+		"Show/Ep1.en.srt":   true,
+	}
+	wantVideo := map[string]bool{
+		"Movies/Film.mkv": true,
+		"Show/Ep1.mp4":    true,
+	}
+	if len(entries) != len(wantMeta)+len(wantVideo) {
+		t.Fatalf("条目数=%d, want %d: %v", len(entries), len(wantMeta)+len(wantVideo), keysOf(entries))
+	}
+	for rel := range wantMeta {
+		e, ok := entries[rel]
+		if !ok {
+			t.Fatalf("缺少伴生条目 %s: %v", rel, keysOf(entries))
+		}
+		if !e.IsMetadata || e.Kind != source.KindUpsert || e.Size <= 0 || e.ModTime <= 0 {
+			t.Fatalf("伴生条目字段错误 %s: %+v", rel, e)
+		}
+	}
+	for rel := range wantVideo {
+		e, ok := entries[rel]
+		if !ok {
+			t.Fatalf("缺少视频条目 %s: %v", rel, keysOf(entries))
+		}
+		if e.IsMetadata || e.Kind != source.KindUpsert {
+			t.Fatalf("视频条目字段错误 %s: %+v", rel, e)
+		}
+	}
+	if _, ok := entries["Movies/sample.nfo"]; ok {
+		t.Fatal("黑名单伴生文件 sample.nfo 不应产出")
+	}
+	if _, ok := entries["Movies/Film.sample.srt"]; ok {
+		t.Fatal("黑名单伴生文件 Film.sample.srt 不应产出")
+	}
+	if summary.ScannedEntries != int64(len(entries)) {
+		t.Fatalf("ScannedEntries=%d, want %d", summary.ScannedEntries, len(entries))
+	}
+}
+
+func TestScanConcurrentDirectoryBatches(t *testing.T) {
+	root := t.TempDir()
+	const dirCount = 24
+	for i := range dirCount {
+		dir := filepath.Join(root, fmt.Sprintf("Movies_%02d", i/6), fmt.Sprintf("Movie_%02d", i))
+		writeFile(t, filepath.Join(dir, "a.mkv"), 2048, "a")
+		writeFile(t, filepath.Join(dir, "b.mp4"), 2048, "b")
+		writeFile(t, filepath.Join(dir, "a.srt"), 80, "sub")
+	}
+	task := &config.TaskConfig{
+		ID:                 "t-conc",
+		Name:               "conc",
+		Enabled:            true,
+		SourceType:         config.SourceTypeLocal,
+		Src:                root,
+		Dst:                filepath.Join(t.TempDir(), "dst"),
+		Mode:               config.ModeLocal,
+		Extensions:         []string{".mkv", ".mp4"},
+		SyncMetadata:       true,
+		MetadataExtensions: []string{".srt"},
+	}
+	p := NewProvider(nil)
+
+	for round := range 3 {
+		var mu sync.Mutex
+		seen := make(map[string]source.Entry)
+		closedDirs := make(map[string]bool)
+		lastDir := ""
+		summary, err := p.Scan(context.Background(), task, func(e source.Entry) error {
+			mu.Lock()
+			defer mu.Unlock()
+			dir := filepath.ToSlash(filepath.Dir(e.RelPath))
+			if dir != lastDir {
+				if closedDirs[dir] {
+					t.Errorf("第 %d 轮目录未整批产出（重复切换）: %s", round, dir)
+				}
+				if lastDir != "" {
+					closedDirs[lastDir] = true
+				}
+				lastDir = dir
+			}
+			if _, dup := seen[e.RelPath]; dup {
+				t.Errorf("第 %d 轮重复产出条目: %s", round, e.RelPath)
+			}
+			seen[e.RelPath] = e
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("第 %d 轮 Scan 失败: %v", round, err)
+		}
+		if summary.ListErrors != 0 {
+			t.Fatalf("第 %d 轮不应出现列举错误: %+v", round, summary)
+		}
+		wantCount := dirCount * 3
+		if len(seen) != wantCount {
+			t.Fatalf("第 %d 轮条目数=%d, want %d", round, len(seen), wantCount)
+		}
+		if summary.ScannedEntries != int64(wantCount) {
+			t.Fatalf("第 %d 轮 ScannedEntries=%d, want %d", round, summary.ScannedEntries, wantCount)
+		}
+	}
+}
+
+func TestScanEmitErrorCancelsWithoutDeadlock(t *testing.T) {
+	root := t.TempDir()
+	for i := range 30 {
+		dir := filepath.Join(root, fmt.Sprintf("Dir_%02d", i))
+		for j := range 3 {
+			writeFile(t, filepath.Join(dir, fmt.Sprintf("f%d.mkv", j)), 2048, "v")
+		}
+	}
+	task := &config.TaskConfig{
+		ID:         "t-emit-err",
+		Name:       "emit-err",
+		Enabled:    true,
+		SourceType: config.SourceTypeLocal,
+		Src:        root,
+		Dst:        filepath.Join(t.TempDir(), "dst"),
+		Mode:       config.ModeLocal,
+		Extensions: []string{".mkv"},
+	}
+	p := NewProvider(nil)
+	sentinel := errors.New("emit stopped")
+	done := make(chan error, 1)
+	go func() {
+		count := 0
+		_, err := p.Scan(context.Background(), task, func(source.Entry) error {
+			count++
+			if count >= 5 {
+				return sentinel
+			}
+			return nil
+		})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("emit 错误应原样透传，实际: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("emit 报错后扫描未在限时内退出（疑似 goroutine 死锁）")
 	}
 }

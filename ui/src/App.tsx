@@ -6,20 +6,23 @@ import {
   ListTodo,
   Loader2,
   RefreshCw,
+  Server,
 } from 'lucide-react'
 import type { PluginBridge } from './bridge'
-import type { Config, Overview, TaskConfig, TaskView, ThemeMode } from './types'
+import type { Config, Overview, ProgressResponse, TaskConfig, TaskView, ThemeMode } from './types'
 import { cloneTask, errText, newTaskDraft } from './utils'
+import DirectProvidersTab from './components/DirectProvidersTab'
 import GDriveTab from './components/GDriveTab'
 import HistorySettingsTab from './components/HistorySettingsTab'
 import TaskModal from './components/TaskModal'
 import TasksTab from './components/TasksTab'
 
-type TabKey = 'tasks' | 'gdrive' | 'history'
+type TabKey = 'tasks' | 'gdrive' | 'direct' | 'history'
 
 const TABS: Array<{ key: TabKey; label: string; icon: typeof ListTodo }> = [
   { key: 'tasks', label: '任务管理', icon: ListTodo },
   { key: 'gdrive', label: 'Google Drive', icon: Cloud },
+  { key: 'direct', label: '直连源', icon: Server },
   { key: 'history', label: '历史与设置', icon: History },
 ]
 
@@ -151,18 +154,41 @@ export default function App({
 
   useEffect(() => {
     if (!anyActive) return
+    let alive = true
     const timer = window.setInterval(() => {
       if (pollBusy.current) return
       pollBusy.current = true
       bridge
-        .request<Overview>('/overview')
-        .then((res) => setOverview(res.data))
+        .request<ProgressResponse>('/progress')
+        .then(async (res) => {
+          if (!alive) return
+          const active = res.data.active || {}
+          const activeCount = res.data.active_count || 0
+          if (activeCount === 0) {
+            const full = await bridge.request<Overview>('/overview')
+            if (alive) {
+              setOverview(full.data)
+            }
+            return
+          }
+          setOverview((prev) => {
+            if (!prev) return prev
+            return {
+              ...prev,
+              active_count: activeCount,
+              tasks: (prev.tasks || []).map((t) => ({ ...t, active: active[t.id] })),
+            }
+          })
+        })
         .catch(() => {})
         .finally(() => {
           pollBusy.current = false
         })
     }, 1500)
-    return () => window.clearInterval(timer)
+    return () => {
+      alive = false
+      window.clearInterval(timer)
+    }
   }, [anyActive, bridge])
 
   const saveConfig = useCallback(
@@ -290,6 +316,8 @@ export default function App({
             onConfigChange={setConfig}
             onRefreshOverview={refreshOverview}
           />
+        ) : tab === 'direct' && config ? (
+          <DirectProvidersTab bridge={bridge} config={config} onSaveConfig={saveConfig} />
         ) : tab === 'history' && overview && config ? (
           <HistorySettingsTab
             bridge={bridge}

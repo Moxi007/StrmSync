@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -53,7 +55,7 @@ type Provider struct {
 	cfg        Config
 	httpClient *http.Client
 
-	tokenMu     sync.Mutex
+	tokenMu     sync.RWMutex
 	tokenPath   string
 	token       *oauthToken
 	tokenLoaded bool
@@ -250,8 +252,31 @@ func parseAPIError(status int, body []byte) *apiError {
 	return ae
 }
 
+const (
+	maxJSONResponseBytes = 16 << 20 // 单页 JSON 响应硬上限 16 MiB（守住 512MB RSS 看门狗）
+	maxErrResponseBytes  = 64 << 10 // 错误体上限 64 KiB
+)
+
 func isRetryableStatus(status int) bool {
 	return status == http.StatusTooManyRequests || status >= 500
+}
+
+// isRetryableAPIError 精确按状态码与 Google Drive 错误 reason 判定是否允许重试：
+// 403 仅对明确限流/后端瞬时故障重试，绝不重试 permissionDenied / insufficientFilePermissions。
+func isRetryableAPIError(ae *apiError) bool {
+	if ae == nil {
+		return false
+	}
+	if isRetryableStatus(ae.StatusCode) {
+		return true
+	}
+	if ae.StatusCode == http.StatusForbidden {
+		switch strings.ToLower(strings.TrimSpace(ae.Reason)) {
+		case "ratelimitexceeded", "userratelimitexceeded", "sharingratelimitexceeded", "quotaexceeded", "backenderror":
+			return true
+		}
+	}
+	return false
 }
 
 func isInvalidChangeTokenErr(err error) bool {
@@ -262,11 +287,44 @@ func isInvalidChangeTokenErr(err error) bool {
 	return false
 }
 
-func sleepBackoff(ctx context.Context, attempt int) error {
+func parseRetryAfter(raw string) (time.Duration, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, false
+	}
+	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+		d := time.Duration(secs) * time.Second
+		if d > 30*time.Second {
+			d = 30 * time.Second
+		}
+		return d, true
+	}
+	if ts, err := http.ParseTime(raw); err == nil {
+		d := time.Until(ts)
+		if d > 0 {
+			if d > 30*time.Second {
+				d = 30 * time.Second
+			}
+			return d, true
+		}
+	}
+	return 0, false
+}
+
+func sleepBackoff(ctx context.Context, attempt int, retryAfter ...string) error {
 	if attempt < 0 {
 		attempt = 0
 	}
 	delay := 100 * time.Millisecond << min(attempt, 4)
+	if len(retryAfter) > 0 {
+		if ra, ok := parseRetryAfter(retryAfter[0]); ok {
+			delay = ra
+		}
+	}
+	// 添加 0~25% 随机抖动防止多 worker 同步惊群
+	if jitterRange := delay / 4; jitterRange > 0 {
+		delay += time.Duration(rand.Int64N(int64(jitterRange)))
+	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
@@ -275,6 +333,21 @@ func sleepBackoff(ctx context.Context, attempt int) error {
 	case <-timer.C:
 		return nil
 	}
+}
+
+func buildDriveRequestURL(endpoint string, params url.Values) string {
+	reqURL := strings.TrimRight(apiBaseURL, "/") + endpoint
+	q := make(url.Values, len(params)+1)
+	for k, vals := range params {
+		q[k] = append([]string(nil), vals...)
+	}
+	if q.Get("prettyPrint") == "" {
+		q.Set("prettyPrint", "false")
+	}
+	if len(q) > 0 {
+		reqURL += "?" + q.Encode()
+	}
+	return reqURL
 }
 
 func (p *Provider) apiGetBytes(ctx context.Context, endpoint string, params url.Values) ([]byte, error) {
@@ -291,11 +364,7 @@ func (p *Provider) apiGetBytes(ctx context.Context, endpoint string, params url.
 		if err != nil {
 			return nil, err
 		}
-		reqURL := strings.TrimRight(apiBaseURL, "/") + endpoint
-		if len(params) > 0 {
-			reqURL += "?" + params.Encode()
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildDriveRequestURL(endpoint, params), nil)
 		if err != nil {
 			return nil, fmt.Errorf("创建 Google Drive 请求失败: %w", err)
 		}
@@ -320,7 +389,7 @@ func (p *Provider) apiGetBytes(ctx context.Context, endpoint string, params url.
 			}
 			return nil, fmt.Errorf("请求 Google Drive API 失败: %w", err)
 		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxJSONResponseBytes))
 		_ = resp.Body.Close()
 		if readErr != nil {
 			lastErr = readErr
@@ -343,9 +412,9 @@ func (p *Provider) apiGetBytes(ctx context.Context, endpoint string, params url.
 				continue
 			}
 		}
-		if isRetryableStatus(resp.StatusCode) && attempt < cfg.MaxRetries {
+		if isRetryableAPIError(ae) && attempt < cfg.MaxRetries {
 			lastErr = ae
-			if bErr := sleepBackoff(ctx, attempt); bErr != nil {
+			if bErr := sleepBackoff(ctx, attempt, resp.Header.Get("Retry-After")); bErr != nil {
 				return nil, bErr
 			}
 			continue
@@ -358,18 +427,85 @@ func (p *Provider) apiGetBytes(ctx context.Context, endpoint string, params url.
 	return nil, errors.New("Google Drive API 请求失败")
 }
 
+// apiGetJSON 以流式解码直接解析 Google Drive JSON 响应，避免每页全量 io.ReadAll 缓冲占用内存。
 func (p *Provider) apiGetJSON(ctx context.Context, endpoint string, params url.Values, out any) error {
-	body, err := p.apiGetBytes(ctx, endpoint, params)
-	if err != nil {
-		return err
+	cfg := p.configSnapshot()
+	client := p.httpClientSnapshot()
+	authRetried := false
+	var lastErr error
+
+	for attempt := 0; attempt <= cfg.MaxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		tok, err := p.validToken(ctx)
+		if err != nil {
+			return err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildDriveRequestURL(endpoint, params), nil)
+		if err != nil {
+			return fmt.Errorf("创建 Google Drive 请求失败: %w", err)
+		}
+		tokenType := tok.TokenType
+		if tokenType == "" {
+			tokenType = "Bearer"
+		}
+		req.Header.Set("Authorization", tokenType+" "+tok.AccessToken)
+		req.Header.Set("Accept", "application/json")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			lastErr = err
+			if attempt < cfg.MaxRetries {
+				if bErr := sleepBackoff(ctx, attempt); bErr != nil {
+					return bErr
+				}
+				continue
+			}
+			return fmt.Errorf("请求 Google Drive API 失败: %w", err)
+		}
+		if resp.StatusCode == http.StatusOK {
+			if out == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrResponseBytes))
+				_ = resp.Body.Close()
+				return nil
+			}
+			lr := io.LimitReader(resp.Body, maxJSONResponseBytes+1)
+			decErr := json.NewDecoder(lr).Decode(out)
+			_ = resp.Body.Close()
+			if decErr != nil {
+				return fmt.Errorf("解析 Google Drive 响应失败: %w", decErr)
+			}
+			return nil
+		}
+
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrResponseBytes))
+		retryAfter := resp.Header.Get("Retry-After")
+		_ = resp.Body.Close()
+		ae := parseAPIError(resp.StatusCode, errBody)
+		if resp.StatusCode == http.StatusUnauthorized && !authRetried {
+			authRetried = true
+			if _, rErr := p.refreshToken(ctx, true); rErr == nil {
+				attempt--
+				continue
+			}
+		}
+		if isRetryableAPIError(ae) && attempt < cfg.MaxRetries {
+			lastErr = ae
+			if bErr := sleepBackoff(ctx, attempt, retryAfter); bErr != nil {
+				return bErr
+			}
+			continue
+		}
+		return ae
 	}
-	if out == nil {
-		return nil
+	if lastErr != nil {
+		return lastErr
 	}
-	if err := json.Unmarshal(body, out); err != nil {
-		return fmt.Errorf("解析 Google Drive 响应失败: %w", err)
-	}
-	return nil
+	return errors.New("Google Drive API 请求失败")
 }
 
 // DownloadFile 流式下载 Drive 文件内容并直接写入 w（绝不将整个文件读入内存）。
@@ -431,11 +567,12 @@ func (p *Provider) DownloadFile(ctx context.Context, fileID string, w io.Writer)
 			}
 		}
 		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrResponseBytes))
+			retryAfter := resp.Header.Get("Retry-After")
 			_ = resp.Body.Close()
 			ae := parseAPIError(resp.StatusCode, body)
-			if isRetryableStatus(resp.StatusCode) && attempt < cfg.MaxRetries {
-				if bErr := sleepBackoff(ctx, attempt); bErr != nil {
+			if isRetryableAPIError(ae) && attempt < cfg.MaxRetries {
+				if bErr := sleepBackoff(ctx, attempt, retryAfter); bErr != nil {
 					return bErr
 				}
 				continue

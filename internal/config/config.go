@@ -14,8 +14,11 @@ import (
 )
 
 const (
-	SourceTypeLocal  = "local"
-	SourceTypeGDrive = "gdrive"
+	SourceTypeLocal       = "local"
+	SourceTypeGDrive      = "gdrive"
+	SourceTypeRclone      = "rclone"
+	SourceTypeOpenList    = "openlist"
+	SourceTypeCloudDrive2 = "clouddrive2"
 
 	ModeLocal = "local"
 	ModeURL   = "url"
@@ -30,6 +33,9 @@ const (
 	GDriveAuthTypeOAuth          = "oauth"
 	GDriveAuthTypeServiceAccount = "service_account"
 
+	DirectAuthTypeToken    = "token"
+	DirectAuthTypePassword = "password"
+
 	NotifyModeOff       = "off"
 	NotifyModeErrorOnly = "error_only"
 	NotifyModeAll       = "all"
@@ -40,6 +46,13 @@ const (
 	MaxGDriveWorkers        = 32
 	DefaultGDriveTimeoutSec = 30
 	DefaultGDriveMaxRetries = 3
+	DefaultDirectWorkers    = 8
+	MaxDirectWorkers        = 32
+	DefaultRcloneTimeoutSec = 60
+	DefaultDirectTimeoutSec = 30
+	MaxDirectTimeoutSec     = 600
+	DefaultDirectMaxRetries = 3
+	MaxDirectMaxRetries     = 10
 	DefaultRefreshDebounce  = 5
 	DefaultGCMissThreshold  = 3
 	DefaultGCMaxDeleteRatio = 0.10
@@ -56,7 +69,7 @@ var DefaultMetadataExtensions = []string{
 }
 
 // Config 是 StrmSync 插件的完整持久化配置（存储在宿主 PluginConfig:StrmSync）。
-// 敏感凭据（GDrive client_secret / OAuth token）严禁落入宿主配置表，统一存于 MP_PLUGIN_DATA_DIR/secrets/（0600）。
+// 敏感凭据（GDrive client_secret / OAuth token / 直连源密码与令牌）严禁落入宿主配置表，统一存于 MP_PLUGIN_DATA_DIR/secrets/（0600）。
 type Config struct {
 	Enabled      bool               `json:"enabled"`
 	Workers      int                `json:"workers"`
@@ -65,6 +78,9 @@ type Config struct {
 	MediaRefresh MediaRefreshConfig `json:"media_refresh"`
 	Notify       NotifyConfig       `json:"notify"`
 	GDrive       GDriveConfig       `json:"gdrive"`
+	Rclone       RcloneConfig       `json:"rclone"`
+	OpenList     OpenListConfig     `json:"openlist"`
+	CloudDrive2  CloudDrive2Config  `json:"clouddrive2"`
 	Tasks        []TaskConfig       `json:"tasks"`
 }
 
@@ -80,6 +96,7 @@ type MediaRefreshConfig struct {
 	Enabled      bool          `json:"enabled"`
 	Server       string        `json:"server,omitempty"`
 	DebounceSec  int           `json:"debounce_sec"`
+	Concurrency  int           `json:"concurrency,omitempty"` // 有界刷新并发数（默认 2，上限 4）
 	PathMappings []PathMapping `json:"path_mappings,omitempty"`
 }
 
@@ -120,6 +137,81 @@ type GDriveRootMapping struct {
 	FolderPath string `json:"folder_path"`
 }
 
+// RcloneRootMapping 定义虚拟本地路径前缀与 rclone remote 的对应关系。
+type RcloneRootMapping struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	LocalPath  string `json:"local_path"`
+	RemoteName string `json:"remote_name"` // rclone 远程名（可带或不带尾部冒号，规范化后统一不含冒号）
+	RemotePath string `json:"remote_path"` // 远程子路径（如 "/" 或 "/Media"）
+}
+
+// RcloneConfig 保存 rclone RC（rclone rcd）直连配置（明文密码剥离落盘至 0600 密钥文件）。
+type RcloneConfig struct {
+	Enabled           bool                `json:"enabled"`
+	Endpoint          string              `json:"endpoint,omitempty"`
+	Username          string              `json:"username,omitempty"`
+	HasPassword       bool                `json:"has_password,omitempty"`
+	PasswordInput     string              `json:"password,omitempty"` // 仅写入入参，保存前剥离
+	ServeEnabled      bool                `json:"serve_enabled"`      // rclone rcd 是否开启 --rc-serve（供伴生元数据流式下载）
+	FastList          bool                `json:"fast_list"`          // 优先单次递归 operations/list（自动触发后端 ListR）
+	ParallelWorkers   int                 `json:"parallel_workers"`
+	RequestTimeoutSec int                 `json:"request_timeout_sec"`
+	MaxRetries        int                 `json:"max_retries"`
+	RootMappings      []RcloneRootMapping `json:"root_mappings"`
+}
+
+// OpenListRootMapping 定义虚拟本地路径前缀与 OpenList / AList 挂载路径的对应关系。
+type OpenListRootMapping struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	LocalPath  string `json:"local_path"`
+	RemotePath string `json:"remote_path"` // OpenList 根路径，如 "/115/Media"
+}
+
+// OpenListConfig 保存 OpenList / AList v3 HTTP API 直连配置（明文令牌与密码剥离落盘至 0600 密钥文件）。
+type OpenListConfig struct {
+	Enabled           bool                  `json:"enabled"`
+	Endpoint          string                `json:"endpoint,omitempty"`
+	AuthType          string                `json:"auth_type,omitempty"` // token | password
+	Username          string                `json:"username,omitempty"`
+	HasPassword       bool                  `json:"has_password,omitempty"`
+	PasswordInput     string                `json:"password,omitempty"` // 仅写入入参，保存前剥离
+	HasToken          bool                  `json:"has_token,omitempty"`
+	TokenInput        string                `json:"token,omitempty"` // 仅写入入参，保存前剥离
+	RefreshCache      bool                  `json:"refresh_cache"`   // /api/fs/list 是否传 refresh=true
+	PerPage           int                   `json:"per_page"`        // 0 表示单次拉取目录全部项
+	ParallelWorkers   int                   `json:"parallel_workers"`
+	RequestTimeoutSec int                   `json:"request_timeout_sec"`
+	MaxRetries        int                   `json:"max_retries"`
+	RootMappings      []OpenListRootMapping `json:"root_mappings"`
+}
+
+// CloudDrive2RootMapping 定义虚拟本地路径前缀与 CloudDrive2 远端目录的对应关系。
+type CloudDrive2RootMapping struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	LocalPath  string `json:"local_path"`
+	RemotePath string `json:"remote_path"` // CD2 绝对路径，如 "/115open/Media"
+}
+
+// CloudDrive2Config 保存 CloudDrive2 原生 gRPC 直连配置（明文令牌与密码剥离落盘至 0600 密钥文件）。
+type CloudDrive2Config struct {
+	Enabled           bool                     `json:"enabled"`
+	Endpoint          string                   `json:"endpoint,omitempty"`
+	AuthType          string                   `json:"auth_type,omitempty"` // token | password
+	Username          string                   `json:"username,omitempty"`
+	HasPassword       bool                     `json:"has_password,omitempty"`
+	PasswordInput     string                   `json:"password,omitempty"` // 仅写入入参，保存前剥离
+	HasToken          bool                     `json:"has_token,omitempty"`
+	TokenInput        string                   `json:"token,omitempty"` // 仅写入入参，保存前剥离
+	ForceRefresh      bool                     `json:"force_refresh"`   // GetSubFiles 是否传 forceRefresh=true
+	ParallelWorkers   int                      `json:"parallel_workers"`
+	RequestTimeoutSec int                      `json:"request_timeout_sec"`
+	MaxRetries        int                      `json:"max_retries"`
+	RootMappings      []CloudDrive2RootMapping `json:"root_mappings"`
+}
+
 // GCConfig 控制单任务的安全垃圾回收护栏。
 type GCConfig struct {
 	DeleteInvalidStrm     bool    `json:"delete_invalid_strm"`
@@ -134,7 +226,7 @@ type TaskConfig struct {
 	ID                 string        `json:"id"`
 	Name               string        `json:"name"`
 	Enabled            bool          `json:"enabled"`
-	SourceType         string        `json:"source_type"` // local | gdrive
+	SourceType         string        `json:"source_type"` // local | gdrive | rclone | openlist | clouddrive2
 	Src                string        `json:"src"`
 	Dst                string        `json:"dst"`
 	Mode               string        `json:"mode"` // local | url
@@ -146,8 +238,10 @@ type TaskConfig struct {
 	FollowSymlinks     bool          `json:"follow_symlinks"`
 	Schedule           string        `json:"schedule,omitempty"`         // 标准 5 段 Cron
 	GDriveScanMode     string        `json:"gdrive_scan_mode,omitempty"` // auto | incremental | full
-	OverwriteExisting  bool          `json:"overwrite_existing"`
-	SyncMetadata       bool          `json:"sync_metadata"`
+	OverwriteExisting       bool          `json:"overwrite_existing"`
+	StrictVerify            bool          `json:"strict_verify,omitempty"`             // 为 true 时跳过三元免读快路径，始终逐字节读取比对目标 .strm
+	UnsafeTombstoneTTLHours int           `json:"unsafe_tombstone_ttl_hours,omitempty"` // 非安全可选：远程挂载盘 tombstone 最长保留小时数（默认 0 禁用自动过期）
+	SyncMetadata            bool          `json:"sync_metadata"`
 	MetadataExtensions []string      `json:"metadata_extensions,omitempty"`
 	MetadataMode       string        `json:"metadata_mode,omitempty"` // copy | symlink
 	MetadataOverwrite  bool          `json:"metadata_overwrite"`
@@ -169,6 +263,7 @@ func Default() Config {
 		MediaRefresh: MediaRefreshConfig{
 			Enabled:     true,
 			DebounceSec: DefaultRefreshDebounce,
+			Concurrency: 2,
 		},
 		Notify: NotifyConfig{
 			Mode: NotifyModeErrorOnly,
@@ -180,15 +275,75 @@ func Default() Config {
 			MaxRetries:        DefaultGDriveMaxRetries,
 			RootMappings:      []GDriveRootMapping{},
 		},
+		Rclone: RcloneConfig{
+			Enabled:           false,
+			FastList:          true,
+			ParallelWorkers:   DefaultDirectWorkers,
+			RequestTimeoutSec: DefaultRcloneTimeoutSec,
+			MaxRetries:        DefaultDirectMaxRetries,
+			RootMappings:      []RcloneRootMapping{},
+		},
+		OpenList: OpenListConfig{
+			Enabled:           false,
+			AuthType:          DirectAuthTypeToken,
+			PerPage:           0,
+			ParallelWorkers:   DefaultDirectWorkers,
+			RequestTimeoutSec: DefaultDirectTimeoutSec,
+			MaxRetries:        DefaultDirectMaxRetries,
+			RootMappings:      []OpenListRootMapping{},
+		},
+		CloudDrive2: CloudDrive2Config{
+			Enabled:           false,
+			AuthType:          DirectAuthTypeToken,
+			ParallelWorkers:   DefaultDirectWorkers,
+			RequestTimeoutSec: DefaultDirectTimeoutSec,
+			MaxRetries:        DefaultDirectMaxRetries,
+			RootMappings:      []CloudDrive2RootMapping{},
+		},
 		Tasks: []TaskConfig{},
 	}
 }
 
-// Clone 返回深拷贝，避免并发读写共享底层切片。
+// Clone 返回深拷贝，避免并发读写共享底层切片（直接内存拷贝，零 JSON 序列化开销）。
 func (c Config) Clone() Config {
-	raw, _ := json.Marshal(c)
-	var out Config
-	_ = json.Unmarshal(raw, &out)
+	out := c
+	if c.MediaRefresh.PathMappings != nil {
+		out.MediaRefresh.PathMappings = append([]PathMapping(nil), c.MediaRefresh.PathMappings...)
+	}
+	if c.GDrive.RootMappings != nil {
+		out.GDrive.RootMappings = append([]GDriveRootMapping(nil), c.GDrive.RootMappings...)
+	}
+	if c.Rclone.RootMappings != nil {
+		out.Rclone.RootMappings = append([]RcloneRootMapping(nil), c.Rclone.RootMappings...)
+	}
+	if c.OpenList.RootMappings != nil {
+		out.OpenList.RootMappings = append([]OpenListRootMapping(nil), c.OpenList.RootMappings...)
+	}
+	if c.CloudDrive2.RootMappings != nil {
+		out.CloudDrive2.RootMappings = append([]CloudDrive2RootMapping(nil), c.CloudDrive2.RootMappings...)
+	}
+	if c.Tasks != nil {
+		out.Tasks = make([]TaskConfig, len(c.Tasks))
+		for i, t := range c.Tasks {
+			cp := t
+			if t.PathMappings != nil {
+				cp.PathMappings = append([]PathMapping(nil), t.PathMappings...)
+			}
+			if t.Extensions != nil {
+				cp.Extensions = append([]string(nil), t.Extensions...)
+			}
+			if t.ExcludeKeywords != nil {
+				cp.ExcludeKeywords = append([]string(nil), t.ExcludeKeywords...)
+			}
+			if t.MetadataExtensions != nil {
+				cp.MetadataExtensions = append([]string(nil), t.MetadataExtensions...)
+			}
+			if t.MetadataBlacklist != nil {
+				cp.MetadataBlacklist = append([]string(nil), t.MetadataBlacklist...)
+			}
+			out.Tasks[i] = cp
+		}
+	}
 	out.Normalize()
 	return out
 }
@@ -212,10 +367,38 @@ func FromMap(raw map[string]any) Config {
 	return cfg
 }
 
-// ToMap 转为可持久化到宿主 PluginConfig 的脱敏字典（永远剥离 client_secret 明文）。
+// FromMapStrict 反序列化宿主配置并在 Normalize 折叠路径前严格执行 Validate 安全校验（供插件 Init 使用，拦截 '..' 与危险路径）。
+func FromMapStrict(raw map[string]any) (Config, error) {
+	cfg := Default()
+	if len(raw) == 0 {
+		cfg.Normalize()
+		return cfg, nil
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return Config{}, fmt.Errorf("序列化宿主配置失败: %w", err)
+	}
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		return Config{}, fmt.Errorf("解析宿主配置失败: %w", err)
+	}
+	if _, hasEnabled := raw["enabled"]; !hasEnabled {
+		cfg.Enabled = true
+	}
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// ToMap 转为可持久化到宿主 PluginConfig 的脱敏字典（永远剥离所有密码、令牌与密钥明文）。
 func (c Config) ToMap() map[string]any {
 	sanitized := c.Clone()
 	sanitized.GDrive.ClientSecretInput = ""
+	sanitized.Rclone.PasswordInput = ""
+	sanitized.OpenList.PasswordInput = ""
+	sanitized.OpenList.TokenInput = ""
+	sanitized.CloudDrive2.PasswordInput = ""
+	sanitized.CloudDrive2.TokenInput = ""
 	raw, _ := json.Marshal(sanitized)
 	var out map[string]any
 	_ = json.Unmarshal(raw, &out)
@@ -238,6 +421,12 @@ func (c *Config) Normalize() {
 	}
 	if c.MediaRefresh.DebounceSec > 120 {
 		c.MediaRefresh.DebounceSec = 120
+	}
+	if c.MediaRefresh.Concurrency <= 0 {
+		c.MediaRefresh.Concurrency = 2
+	}
+	if c.MediaRefresh.Concurrency > 4 {
+		c.MediaRefresh.Concurrency = 4
 	}
 	switch strings.ToLower(strings.TrimSpace(c.Notify.Mode)) {
 	case NotifyModeOff, NotifyModeErrorOnly, NotifyModeAll:
@@ -283,6 +472,133 @@ func (c *Config) Normalize() {
 		rm.FolderPath = CleanPosixPath(rm.FolderPath)
 	}
 
+	c.Rclone.Endpoint = strings.TrimRight(strings.TrimSpace(c.Rclone.Endpoint), "/")
+	c.Rclone.Username = strings.TrimSpace(c.Rclone.Username)
+	if c.Rclone.ParallelWorkers <= 0 {
+		c.Rclone.ParallelWorkers = DefaultDirectWorkers
+	}
+	if c.Rclone.ParallelWorkers > MaxDirectWorkers {
+		c.Rclone.ParallelWorkers = MaxDirectWorkers
+	}
+	if c.Rclone.RequestTimeoutSec <= 0 {
+		c.Rclone.RequestTimeoutSec = DefaultRcloneTimeoutSec
+	}
+	if c.Rclone.RequestTimeoutSec > MaxDirectTimeoutSec {
+		c.Rclone.RequestTimeoutSec = MaxDirectTimeoutSec
+	}
+	if c.Rclone.MaxRetries < 0 {
+		c.Rclone.MaxRetries = DefaultDirectMaxRetries
+	}
+	if c.Rclone.MaxRetries > MaxDirectMaxRetries {
+		c.Rclone.MaxRetries = MaxDirectMaxRetries
+	}
+	if c.Rclone.RootMappings == nil {
+		c.Rclone.RootMappings = []RcloneRootMapping{}
+	}
+	for i := range c.Rclone.RootMappings {
+		rm := &c.Rclone.RootMappings[i]
+		rm.ID = strings.TrimSpace(rm.ID)
+		if rm.ID == "" {
+			rm.ID = newShortID("rc")
+		}
+		rm.Name = strings.TrimSpace(rm.Name)
+		rm.LocalPath = CleanPosixPath(rm.LocalPath)
+		rm.RemoteName = strings.TrimRight(strings.TrimSpace(rm.RemoteName), ":")
+		rm.RemotePath = CleanRemotePosixPath(rm.RemotePath)
+		if rm.RemotePath == "" {
+			rm.RemotePath = "/"
+		}
+	}
+
+	c.OpenList.Endpoint = strings.TrimRight(strings.TrimSpace(c.OpenList.Endpoint), "/")
+	switch strings.ToLower(strings.TrimSpace(c.OpenList.AuthType)) {
+	case DirectAuthTypePassword:
+		c.OpenList.AuthType = DirectAuthTypePassword
+	default:
+		c.OpenList.AuthType = DirectAuthTypeToken
+	}
+	c.OpenList.Username = strings.TrimSpace(c.OpenList.Username)
+	if c.OpenList.PerPage < 0 {
+		c.OpenList.PerPage = 0
+	}
+	if c.OpenList.ParallelWorkers <= 0 {
+		c.OpenList.ParallelWorkers = DefaultDirectWorkers
+	}
+	if c.OpenList.ParallelWorkers > MaxDirectWorkers {
+		c.OpenList.ParallelWorkers = MaxDirectWorkers
+	}
+	if c.OpenList.RequestTimeoutSec <= 0 {
+		c.OpenList.RequestTimeoutSec = DefaultDirectTimeoutSec
+	}
+	if c.OpenList.RequestTimeoutSec > MaxDirectTimeoutSec {
+		c.OpenList.RequestTimeoutSec = MaxDirectTimeoutSec
+	}
+	if c.OpenList.MaxRetries < 0 {
+		c.OpenList.MaxRetries = DefaultDirectMaxRetries
+	}
+	if c.OpenList.MaxRetries > MaxDirectMaxRetries {
+		c.OpenList.MaxRetries = MaxDirectMaxRetries
+	}
+	if c.OpenList.RootMappings == nil {
+		c.OpenList.RootMappings = []OpenListRootMapping{}
+	}
+	for i := range c.OpenList.RootMappings {
+		rm := &c.OpenList.RootMappings[i]
+		rm.ID = strings.TrimSpace(rm.ID)
+		if rm.ID == "" {
+			rm.ID = newShortID("ol")
+		}
+		rm.Name = strings.TrimSpace(rm.Name)
+		rm.LocalPath = CleanPosixPath(rm.LocalPath)
+		rm.RemotePath = CleanRemotePosixPath(rm.RemotePath)
+		if rm.RemotePath == "" {
+			rm.RemotePath = "/"
+		}
+	}
+
+	c.CloudDrive2.Endpoint = strings.TrimRight(strings.TrimSpace(c.CloudDrive2.Endpoint), "/")
+	switch strings.ToLower(strings.TrimSpace(c.CloudDrive2.AuthType)) {
+	case DirectAuthTypePassword:
+		c.CloudDrive2.AuthType = DirectAuthTypePassword
+	default:
+		c.CloudDrive2.AuthType = DirectAuthTypeToken
+	}
+	c.CloudDrive2.Username = strings.TrimSpace(c.CloudDrive2.Username)
+	if c.CloudDrive2.ParallelWorkers <= 0 {
+		c.CloudDrive2.ParallelWorkers = DefaultDirectWorkers
+	}
+	if c.CloudDrive2.ParallelWorkers > MaxDirectWorkers {
+		c.CloudDrive2.ParallelWorkers = MaxDirectWorkers
+	}
+	if c.CloudDrive2.RequestTimeoutSec <= 0 {
+		c.CloudDrive2.RequestTimeoutSec = DefaultDirectTimeoutSec
+	}
+	if c.CloudDrive2.RequestTimeoutSec > MaxDirectTimeoutSec {
+		c.CloudDrive2.RequestTimeoutSec = MaxDirectTimeoutSec
+	}
+	if c.CloudDrive2.MaxRetries < 0 {
+		c.CloudDrive2.MaxRetries = DefaultDirectMaxRetries
+	}
+	if c.CloudDrive2.MaxRetries > MaxDirectMaxRetries {
+		c.CloudDrive2.MaxRetries = MaxDirectMaxRetries
+	}
+	if c.CloudDrive2.RootMappings == nil {
+		c.CloudDrive2.RootMappings = []CloudDrive2RootMapping{}
+	}
+	for i := range c.CloudDrive2.RootMappings {
+		rm := &c.CloudDrive2.RootMappings[i]
+		rm.ID = strings.TrimSpace(rm.ID)
+		if rm.ID == "" {
+			rm.ID = newShortID("cd2")
+		}
+		rm.Name = strings.TrimSpace(rm.Name)
+		rm.LocalPath = CleanPosixPath(rm.LocalPath)
+		rm.RemotePath = CleanRemotePosixPath(rm.RemotePath)
+		if rm.RemotePath == "" {
+			rm.RemotePath = "/"
+		}
+	}
+
 	if c.Tasks == nil {
 		c.Tasks = []TaskConfig{}
 	}
@@ -294,7 +610,9 @@ func (c *Config) Normalize() {
 		}
 		t.Name = strings.TrimSpace(t.Name)
 		t.SourceType = strings.ToLower(strings.TrimSpace(t.SourceType))
-		if t.SourceType != SourceTypeGDrive {
+		switch t.SourceType {
+		case SourceTypeGDrive, SourceTypeRclone, SourceTypeOpenList, SourceTypeCloudDrive2:
+		default:
 			t.SourceType = SourceTypeLocal
 		}
 		t.Src = CleanPosixPath(t.Src)
@@ -326,11 +644,80 @@ func (c *Config) Normalize() {
 		if t.GC.MaxDeleteRatio <= 0 || t.GC.MaxDeleteRatio > 1.0 {
 			t.GC.MaxDeleteRatio = DefaultGCMaxDeleteRatio
 		}
+		if t.UnsafeTombstoneTTLHours < 0 {
+			t.UnsafeTombstoneTTLHours = 0
+		}
 	}
 }
 
 // Validate 校验配置完整性、路径安全性、Cron 语法与任务唯一性。
 func (c *Config) Validate() error {
+	// 在 Normalize 的 filepath.Clean 之前校验全部原始路径，防止 ".." 被静默折叠或携带控制字符
+	for i, rm := range c.GDrive.RootMappings {
+		if rm.LocalPath != "" {
+			if err := ValidateSafeAbsPath(rm.LocalPath, fmt.Sprintf("GDrive 根映射 #%d 的 local_path", i+1)); err != nil {
+				return err
+			}
+		}
+		if rm.FolderPath != "" {
+			if err := ValidateSafeRemoteDirPath(rm.FolderPath, fmt.Sprintf("GDrive 根映射 #%d 的 folder_path", i+1)); err != nil {
+				return err
+			}
+		}
+	}
+	for i, rm := range c.Rclone.RootMappings {
+		if rm.LocalPath != "" {
+			if err := ValidateSafeAbsPath(rm.LocalPath, fmt.Sprintf("rclone 根映射 #%d 的 local_path", i+1)); err != nil {
+				return err
+			}
+		}
+		if rm.RemotePath != "" {
+			if err := ValidateSafeRemoteDirPath(rm.RemotePath, fmt.Sprintf("rclone 根映射 #%d 的 remote_path", i+1)); err != nil {
+				return err
+			}
+		}
+	}
+	for i, rm := range c.OpenList.RootMappings {
+		if rm.LocalPath != "" {
+			if err := ValidateSafeAbsPath(rm.LocalPath, fmt.Sprintf("OpenList 根映射 #%d 的 local_path", i+1)); err != nil {
+				return err
+			}
+		}
+		if rm.RemotePath != "" {
+			if err := ValidateSafeRemoteDirPath(rm.RemotePath, fmt.Sprintf("OpenList 根映射 #%d 的 remote_path", i+1)); err != nil {
+				return err
+			}
+		}
+	}
+	for i, rm := range c.CloudDrive2.RootMappings {
+		if rm.LocalPath != "" {
+			if err := ValidateSafeAbsPath(rm.LocalPath, fmt.Sprintf("CloudDrive2 根映射 #%d 的 local_path", i+1)); err != nil {
+				return err
+			}
+		}
+		if rm.RemotePath != "" {
+			if err := ValidateSafeRemoteDirPath(rm.RemotePath, fmt.Sprintf("CloudDrive2 根映射 #%d 的 remote_path", i+1)); err != nil {
+				return err
+			}
+		}
+	}
+	for i, t := range c.Tasks {
+		label := strings.TrimSpace(t.Name)
+		if label == "" {
+			label = fmt.Sprintf("#%d", i+1)
+		}
+		if t.Src != "" {
+			if err := ValidateSafeAbsPath(t.Src, "任务 "+label+" 源目录"); err != nil {
+				return err
+			}
+		}
+		if t.Dst != "" {
+			if err := ValidateSafeAbsPath(t.Dst, "任务 "+label+" STRM 输出目录"); err != nil {
+				return err
+			}
+		}
+	}
+
 	c.Normalize()
 
 	if c.GDrive.RedirectURL != "" && c.GDrive.RedirectURL != "urn:ietf:wg:oauth:2.0:oob" {
@@ -348,6 +735,7 @@ func (c *Config) Validate() error {
 	}
 
 	seenRMID := make(map[string]bool)
+	seenRMLocal := make(map[string]bool)
 	for i, rm := range c.GDrive.RootMappings {
 		if rm.LocalPath == "" || !strings.HasPrefix(rm.LocalPath, "/") {
 			return fmt.Errorf("GDrive 根映射 #%d 的 local_path 必须为绝对路径", i+1)
@@ -359,6 +747,93 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("GDrive 根映射 ID 重复: %s", rm.ID)
 		}
 		seenRMID[rm.ID] = true
+		normLocal := CleanPosixPath(rm.LocalPath)
+		if seenRMLocal[normLocal] {
+			return fmt.Errorf("GDrive 根映射 #%d 的 local_path 重复: %s", i+1, normLocal)
+		}
+		seenRMLocal[normLocal] = true
+	}
+
+	validateHTTPURL := func(raw, label string) error {
+		if raw == "" {
+			return nil
+		}
+		low := strings.ToLower(raw)
+		if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") {
+			return fmt.Errorf("%s仅支持 http:// 或 https:// 协议", label)
+		}
+		return nil
+	}
+	if err := validateHTTPURL(c.Rclone.Endpoint, "rclone RC 地址"); err != nil {
+		return err
+	}
+	seenRcloneID := make(map[string]bool)
+	seenRcloneLocal := make(map[string]bool)
+	for i, rm := range c.Rclone.RootMappings {
+		if rm.LocalPath == "" || !strings.HasPrefix(rm.LocalPath, "/") {
+			return fmt.Errorf("rclone 根映射 #%d 的 local_path 必须为绝对路径", i+1)
+		}
+		if rm.RemoteName == "" {
+			return fmt.Errorf("rclone 根映射 #%d 的 remote_name 不能为空", i+1)
+		}
+		if rm.RemotePath == "" || !strings.HasPrefix(rm.RemotePath, "/") {
+			return fmt.Errorf("rclone 根映射 #%d 的 remote_path 必须以 / 开头", i+1)
+		}
+		if seenRcloneID[rm.ID] {
+			return fmt.Errorf("rclone 根映射 ID 重复: %s", rm.ID)
+		}
+		seenRcloneID[rm.ID] = true
+		normLocal := CleanPosixPath(rm.LocalPath)
+		if seenRcloneLocal[normLocal] {
+			return fmt.Errorf("rclone 根映射 #%d 的 local_path 重复: %s", i+1, normLocal)
+		}
+		seenRcloneLocal[normLocal] = true
+	}
+
+	if err := validateHTTPURL(c.OpenList.Endpoint, "OpenList 地址"); err != nil {
+		return err
+	}
+	seenOLID := make(map[string]bool)
+	seenOLLocal := make(map[string]bool)
+	for i, rm := range c.OpenList.RootMappings {
+		if rm.LocalPath == "" || !strings.HasPrefix(rm.LocalPath, "/") {
+			return fmt.Errorf("OpenList 根映射 #%d 的 local_path 必须为绝对路径", i+1)
+		}
+		if rm.RemotePath == "" || !strings.HasPrefix(rm.RemotePath, "/") {
+			return fmt.Errorf("OpenList 根映射 #%d 的 remote_path 必须以 / 开头", i+1)
+		}
+		if seenOLID[rm.ID] {
+			return fmt.Errorf("OpenList 根映射 ID 重复: %s", rm.ID)
+		}
+		seenOLID[rm.ID] = true
+		normLocal := CleanPosixPath(rm.LocalPath)
+		if seenOLLocal[normLocal] {
+			return fmt.Errorf("OpenList 根映射 #%d 的 local_path 重复: %s", i+1, normLocal)
+		}
+		seenOLLocal[normLocal] = true
+	}
+
+	if err := validateHTTPURL(c.CloudDrive2.Endpoint, "CloudDrive2 地址"); err != nil {
+		return err
+	}
+	seenCD2ID := make(map[string]bool)
+	seenCD2Local := make(map[string]bool)
+	for i, rm := range c.CloudDrive2.RootMappings {
+		if rm.LocalPath == "" || !strings.HasPrefix(rm.LocalPath, "/") {
+			return fmt.Errorf("CloudDrive2 根映射 #%d 的 local_path 必须为绝对路径", i+1)
+		}
+		if rm.RemotePath == "" || !strings.HasPrefix(rm.RemotePath, "/") {
+			return fmt.Errorf("CloudDrive2 根映射 #%d 的 remote_path 必须以 / 开头", i+1)
+		}
+		if seenCD2ID[rm.ID] {
+			return fmt.Errorf("CloudDrive2 根映射 ID 重复: %s", rm.ID)
+		}
+		seenCD2ID[rm.ID] = true
+		normLocal := CleanPosixPath(rm.LocalPath)
+		if seenCD2Local[normLocal] {
+			return fmt.Errorf("CloudDrive2 根映射 #%d 的 local_path 重复: %s", i+1, normLocal)
+		}
+		seenCD2Local[normLocal] = true
 	}
 
 	seenTaskID := make(map[string]bool)
@@ -462,6 +937,52 @@ func CleanPosixPath(p string) string {
 		clean = strings.TrimRight(clean, "/")
 	}
 	return clean
+}
+
+// CleanRemotePosixPath 规范化远端 POSIX 路径，仅清理分隔符、'.' 段与尾随斜杠，完整保留合法的段首尾空格（如 "/Media "）。
+func CleanRemotePosixPath(p string) string {
+	p = strings.ReplaceAll(p, `\`, "/")
+	if p == "" {
+		return ""
+	}
+	clean := filepath.ToSlash(filepath.Clean(p))
+	if clean != "/" {
+		clean = strings.TrimRight(clean, "/")
+	}
+	return clean
+}
+
+// ValidateSafeRemoteDirPath 校验远端绝对目录路径安全性（允许根目录 '/'，完整保留首尾空格，拒绝相对路径、'..' 与控制字符）。
+func ValidateSafeRemoteDirPath(raw, label string) error {
+	if raw == "" {
+		return fmt.Errorf("%s不能为空", label)
+	}
+	if strings.ContainsRune(raw, '\x00') || strings.ContainsAny(raw, "\r\n") {
+		return fmt.Errorf("%s包含非法控制字符", label)
+	}
+	slash := strings.ReplaceAll(raw, `\`, "/")
+	if !strings.HasPrefix(slash, "/") {
+		return fmt.Errorf("%s必须以 / 开头", label)
+	}
+	for _, seg := range strings.Split(slash, "/") {
+		if seg == ".." {
+			return fmt.Errorf("%s禁止包含路径穿越段 '..'", label)
+		}
+	}
+	return nil
+}
+
+// ValidateSafeRemoteAbsPath 校验远端绝对路径安全性，完整保留首尾空格并拒绝 NUL、控制字符、相对路径、'..' 与根目录 '/'。
+func ValidateSafeRemoteAbsPath(raw, label string) error {
+	if err := ValidateSafeRemoteDirPath(raw, label); err != nil {
+		return err
+	}
+	slash := strings.ReplaceAll(raw, `\`, "/")
+	clean := CleanRemotePosixPath(slash)
+	if clean == "/" {
+		return fmt.Errorf("%s不能为根目录 '/'", label)
+	}
+	return nil
 }
 
 // ValidateSafeAbsPath 校验绝对路径安全性（拒绝 NUL、相对路径与 ".." 段）。
@@ -733,6 +1254,55 @@ func (s *SecretStore) PurgeAll() error {
 		return nil
 	}
 	return os.RemoveAll(s.dir)
+}
+
+// RemoteSecrets 集中以 0600 权限隔离存储 rclone RC / OpenList / CloudDrive2 的密码与令牌，绝不写入宿主 PluginConfig。
+type RemoteSecrets struct {
+	RclonePassword      string `json:"rclone_password,omitempty"`
+	OpenListPassword    string `json:"openlist_password,omitempty"`
+	OpenListToken       string `json:"openlist_token,omitempty"`
+	CloudDrive2Password string `json:"clouddrive2_password,omitempty"`
+	CloudDrive2Token    string `json:"clouddrive2_token,omitempty"`
+}
+
+func (s *SecretStore) remoteSecretsPath() string {
+	return filepath.Join(s.dir, "remote_secrets.json")
+}
+
+func (s *SecretStore) LoadRemoteSecrets() (RemoteSecrets, error) {
+	if s == nil || s.dir == "" {
+		return RemoteSecrets{}, nil
+	}
+	raw, err := os.ReadFile(s.remoteSecretsPath())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return RemoteSecrets{}, nil
+		}
+		return RemoteSecrets{}, err
+	}
+	var sec RemoteSecrets
+	if err := json.Unmarshal(raw, &sec); err != nil {
+		return RemoteSecrets{}, err
+	}
+	return sec, nil
+}
+
+func (s *SecretStore) SaveRemoteSecrets(sec RemoteSecrets) error {
+	if s == nil || s.dir == "" {
+		return errors.New("未配置插件数据目录")
+	}
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(sec)
+	if err != nil {
+		return err
+	}
+	tmp := s.remoteSecretsPath() + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.remoteSecretsPath())
 }
 
 func normalizeExts(in, fallback []string) []string {
