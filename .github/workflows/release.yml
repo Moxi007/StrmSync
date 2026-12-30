@@ -58,6 +58,15 @@ jobs:
           done
           (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt)
 
+      - name: Generate plugin registry index
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          go run ./cmd/registrygen \
+            -manifest manifest.yaml \
+            -dist dist \
+            -base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}" \
+            -out dist/registry.json
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -69,3 +78,20 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+
+      - name: Commit registry.json to main
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          git fetch origin main:refs/remotes/origin/main
+          git checkout -B main refs/remotes/origin/main
+          cp dist/registry.json registry.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add registry.json
+          if git diff --cached --quiet; then
+            echo "registry.json 无变化"
+            exit 0
+          fi
+          git commit -m "chore(registry): 更新 StrmSync 插件源索引 ${GITHUB_REF_NAME}"
+          git push origin main
