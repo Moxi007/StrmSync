@@ -351,6 +351,8 @@ func TestBoundedParallelBFSPaginationPruningAndTraversal(t *testing.T) {
 		Extensions:         config.DefaultVideoExtensions,
 		MetadataExtensions: config.DefaultMetadataExtensions,
 		SyncMetadata:       true,
+		SubtitleExtensions: config.DefaultSubtitleExtensions,
+		SyncSubtitles:      true,
 		ExcludeKeywords:    []string{"@eaDir"},
 	}
 

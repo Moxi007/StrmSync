@@ -16,6 +16,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 	"github.com/Moxi007/StrmSync/internal/config"
 	"github.com/Moxi007/StrmSync/internal/source"
+	"github.com/Moxi007/StrmSync/internal/source/localfs"
 	"github.com/Moxi007/StrmSync/internal/store"
 )
 
@@ -2571,4 +2572,229 @@ func TestDstDirCacheUpdatedWithinSameBatchRespectsNoOverwrite(t *testing.T) {
 	if strings.TrimSpace(string(raw)) != "/rclone/media/Show/Ep01.mkv" {
 		t.Fatalf("OverwriteExisting=false 时同批后续冲突条目不得覆盖首条写入的 Ep01.strm，实际内容=%q", string(raw))
 	}
+}
+
+func TestMetadataAndSubtitlesIndependentModesLocalAndRemoteAndGC(t *testing.T) {
+	ctx := context.Background()
+	writeFile := func(t *testing.T, p, body string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. 本地源：元数据复制 + 字幕软链接 + 共享黑名单 + 共享覆盖 + GC 安全清理已登记伴生软链并回收空目录
+	t.Run("local_split_modes_and_tracked_symlink_gc", func(t *testing.T) {
+		src := filepath.Join(t.TempDir(), "src")
+		dst := filepath.Join(t.TempDir(), "dst")
+		movieDir := filepath.Join(src, "Movies", "Alpha")
+		writeFile(t, filepath.Join(movieDir, "Alpha.mkv"), "video-data")
+		writeFile(t, filepath.Join(movieDir, "Alpha.nfo"), "<movie>Alpha</movie>")
+		writeFile(t, filepath.Join(movieDir, "poster.jpg"), "poster-bytes")
+		writeFile(t, filepath.Join(movieDir, "Alpha.zh.srt"), "1\n00:00:01,000 --> 00:00:02,000\nhi\n")
+		writeFile(t, filepath.Join(movieDir, "Alpha.sample.srt"), "blacklisted")
+
+		task := baseTask("t-local-split", src, dst)
+		task.SourceType = config.SourceTypeLocal
+		task.SyncMetadata = true
+		task.MetadataExtensions = []string{".nfo", ".jpg"}
+		task.MetadataMode = config.MetadataModeCopy
+		task.SyncSubtitles = true
+		task.SubtitleExtensions = []string{".srt", ".ass"}
+		task.SubtitleMode = config.MetadataModeSymlink
+		task.MetadataOverwrite = true
+		task.MetadataBlacklist = []string{"sample"}
+		task.GC.DeleteInvalidStrm = true
+		task.GC.DeleteInvalidMetadata = true
+		task.GC.CleanEmptyDirs = true
+		task.GC.MissThreshold = 1
+		task.GC.MaxDeleteRatio = 1.0
+
+		cfg := config.Default()
+		cfg.Tasks = []config.TaskConfig{task}
+		cfg.Normalize()
+		prov := localfs.NewProvider(nil)
+		mgr, st := newTestManager(t, cfg, prov)
+
+		hist, err := mgr.RunTaskSync(ctx, task.ID, RunOptions{Trigger: "manual"})
+		if err != nil {
+			t.Fatalf("首次本地扫描失败: %v", err)
+		}
+		if hist.Processed != 1 || hist.MetadataSynced != 3 {
+			t.Fatalf("应生成 1 个 STRM 并同步 3 个伴生文件（nfo+jpg+zh.srt，排除 sample.srt），实际: %+v", hist)
+		}
+
+		dstDir := filepath.Join(dst, "Movies", "Alpha")
+		nfoFI, err := os.Lstat(filepath.Join(dstDir, "Alpha.nfo"))
+		if err != nil || !nfoFI.Mode().IsRegular() {
+			t.Fatalf("Alpha.nfo 应为普通复制文件: fi=%v err=%v", nfoFI, err)
+		}
+		jpgFI, err := os.Lstat(filepath.Join(dstDir, "poster.jpg"))
+		if err != nil || !jpgFI.Mode().IsRegular() {
+			t.Fatalf("poster.jpg 应为普通复制文件: fi=%v err=%v", jpgFI, err)
+		}
+		srtPath := filepath.Join(dstDir, "Alpha.zh.srt")
+		srtFI, err := os.Lstat(srtPath)
+		if err != nil || srtFI.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("Alpha.zh.srt 应为软链接: fi=%v err=%v", srtFI, err)
+		}
+		gotTarget, err := os.Readlink(srtPath)
+		wantTarget := config.CleanPosixPath(filepath.Join(movieDir, "Alpha.zh.srt"))
+		if err != nil || gotTarget != wantTarget {
+			t.Fatalf("Alpha.zh.srt 软链目标=%q, want %q (err=%v)", gotTarget, wantTarget, err)
+		}
+		if _, err := os.Lstat(filepath.Join(dstDir, "Alpha.sample.srt")); !os.IsNotExist(err) {
+			t.Fatalf("命中共享黑名单的 Alpha.sample.srt 不应同步")
+		}
+
+		// 二次扫描应全部增量跳过（零重写）
+		hist2, err := mgr.RunTaskSync(ctx, task.ID, RunOptions{Trigger: "manual"})
+		if err != nil || hist2.MetadataSynced != 0 {
+			t.Fatalf("二次扫描应跳过未变更的复制元数据与软链字幕: hist=%+v err=%v", hist2, err)
+		}
+
+		// 回拨 LastSeen 避开同秒 scanStart 防护，然后删除源视频执行 GC：
+		// 应清理 STRM、复制元数据、已登记软链字幕并回收空目录，且源文件绝不被删除
+		videoSrc := config.CleanPosixPath(filepath.Join(movieDir, "Alpha.mkv"))
+		oldRec, gErr := st.GetFile(ctx, task.ID, videoSrc)
+		if gErr != nil || oldRec == nil {
+			t.Fatalf("读取视频索引失败: rec=%+v err=%v", oldRec, gErr)
+		}
+		oldRec.LastSeen = time.Now().Unix() - 3600
+		if err := st.BatchUpsertFiles(ctx, []store.FileRecord{*oldRec}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(movieDir, "Alpha.mkv")); err != nil {
+			t.Fatal(err)
+		}
+		hist3, err := mgr.RunTaskSync(ctx, task.ID, RunOptions{Trigger: "manual"})
+		if err != nil {
+			t.Fatalf("GC 扫描失败: %v", err)
+		}
+		if hist3.GCDeleted != 1 {
+			t.Fatalf("应回收 1 条失效 STRM: hist=%+v", hist3)
+		}
+		if _, err := os.Lstat(dstDir); !os.IsNotExist(err) {
+			t.Fatalf("已登记的字幕软链与目录元数据清理后，空目录应被回收: err=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(movieDir, "Alpha.zh.srt")); err != nil {
+			t.Fatalf("GC 删除软链接时绝不可删除源字幕文件: %v", err)
+		}
+	})
+
+	// 2. 直连远程源：元数据 copy（走 DownloadFile）+ 字幕 symlink（不走 DownloadFile，指向应用 PathMappings 后的源路径）
+	t.Run("remote_direct_metadata_copy_and_subtitle_symlink", func(t *testing.T) {
+		dst := filepath.Join(t.TempDir(), "strm-remote")
+		task := baseTask("t-remote-split", "/rclone/media", dst)
+		task.SourceType = config.SourceTypeRclone
+		task.Mode = config.ModeURL
+		task.URLPrefix = "https://cdn.example.com/raw"
+		task.PathMappings = []config.PathMapping{
+			{From: "/rclone/media", To: "/emby/cloud"},
+		}
+		task.SyncMetadata = true
+		task.MetadataExtensions = []string{".nfo"}
+		task.MetadataMode = config.MetadataModeCopy
+		task.SyncSubtitles = true
+		task.SubtitleExtensions = []string{".srt"}
+		task.SubtitleMode = config.MetadataModeSymlink
+		task.MetadataOverwrite = true
+
+		cfg := config.Default()
+		cfg.Tasks = []config.TaskConfig{task}
+		cfg.Normalize()
+
+		prov := &fakeBatchRemoteProvider{
+			name: config.SourceTypeRclone,
+			batches: []source.DirBatch{
+				{
+					RelDir: "Movies/Beta",
+					Entries: []source.Entry{
+						{
+							Kind:    source.KindUpsert,
+							SrcPath: "/rclone/media/Movies/Beta/Beta.mkv",
+							RelPath: "Movies/Beta/Beta.mkv",
+							Size:    4096,
+							ModTime: 1700000100,
+							FileID:  "gd:Beta/Beta.mkv",
+						},
+						{
+							Kind:       source.KindUpsert,
+							SrcPath:    "/rclone/media/Movies/Beta/Beta.nfo",
+							RelPath:    "Movies/Beta/Beta.nfo",
+							Size:       int64(len("<movie>Beta</movie>")),
+							ModTime:    1700000100,
+							FileID:     "gd:Beta/Beta.nfo",
+							IsMetadata: true,
+						},
+						{
+							Kind:       source.KindUpsert,
+							SrcPath:    "/rclone/media/Movies/Beta/Beta.zh.srt",
+							RelPath:    "Movies/Beta/Beta.zh.srt",
+							Size:       32,
+							ModTime:    1700000100,
+							FileID:     "gd:Beta/Beta.zh.srt",
+							IsMetadata: true,
+						},
+					},
+				},
+			},
+			// 仅放 nfo 下载内容：若字幕误触发 DownloadFile 会直接报错，反证字幕确实走纯软链未走网络下载
+			metaPayloads: map[string]string{
+				"gd:Beta/Beta.nfo": "<movie>Beta</movie>",
+			},
+		}
+		mgr, _ := newTestManager(t, cfg, prov)
+
+		hist, err := mgr.RunTaskSync(ctx, task.ID, RunOptions{Trigger: "manual"})
+		if err != nil {
+			t.Fatalf("直连混合模式扫描失败: %v", err)
+		}
+		if hist.Processed != 1 || hist.MetadataSynced != 2 || hist.Errors != 0 {
+			t.Fatalf("直连混合模式统计异常: %+v", hist)
+		}
+
+		nfoPath := filepath.Join(dst, "Movies", "Beta", "Beta.nfo")
+		nfoBytes, err := os.ReadFile(nfoPath)
+		if err != nil || string(nfoBytes) != "<movie>Beta</movie>" {
+			t.Fatalf("直连元数据应通过下载复制落盘: data=%q err=%v", string(nfoBytes), err)
+		}
+
+		srtPath := filepath.Join(dst, "Movies", "Beta", "Beta.zh.srt")
+		srtFI, err := os.Lstat(srtPath)
+		if err != nil || srtFI.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("直连字幕应创建为软链接: fi=%v err=%v", srtFI, err)
+		}
+		target, err := os.Readlink(srtPath)
+		if err != nil || target != "/emby/cloud/Movies/Beta/Beta.zh.srt" {
+			t.Fatalf("直连字幕软链目标应应用 PathMappings: got=%q err=%v", target, err)
+		}
+
+		// 二次扫描应增量跳过，不重新创建软链也不重新下载
+		hist2, err := mgr.RunTaskSync(ctx, task.ID, RunOptions{Trigger: "manual"})
+		if err != nil || hist2.MetadataSynced != 0 || hist2.Errors != 0 {
+			t.Fatalf("直连二次扫描应全部增量跳过: hist=%+v err=%v", hist2, err)
+		}
+
+		// 将字幕模式切回 copy 并提供下载负载：应将原软链原子替换为普通文件
+		prov.metaPayloads["gd:Beta/Beta.zh.srt"] = "subtitle-body"
+		cfgCopy := cfg.Clone()
+		cfgCopy.Tasks[0].SubtitleMode = config.MetadataModeCopy
+		mgr.UpdateConfig(cfgCopy)
+		hist3, err := mgr.RunTaskSync(ctx, task.ID, RunOptions{Trigger: "manual"})
+		if err != nil || hist3.MetadataSynced != 1 {
+			t.Fatalf("字幕从 symlink 切回 copy 后应重建 1 个文件: hist=%+v err=%v", hist3, err)
+		}
+		srtFIAfter, err := os.Lstat(srtPath)
+		if err != nil || srtFIAfter.Mode()&os.ModeSymlink != 0 || !srtFIAfter.Mode().IsRegular() {
+			t.Fatalf("切回 copy 后字幕应变为普通文件: fi=%v err=%v", srtFIAfter, err)
+		}
+		srtBody, err := os.ReadFile(srtPath)
+		if err != nil || string(srtBody) != "subtitle-body" {
+			t.Fatalf("切回 copy 后字幕内容异常: body=%q err=%v", string(srtBody), err)
+		}
+	})
 }

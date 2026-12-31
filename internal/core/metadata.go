@@ -82,36 +82,97 @@ func isLikelyLangTag(tag string) bool {
 	return false
 }
 
-// IsMetadataMatch 判断文件名是否命中任务的伴生元数据扩展名白名单且未被黑名单排除。
+// IsMetadataMatch 判断文件名是否命中任务的元数据或字幕扩展名白名单且未被黑名单排除。
 func IsMetadataMatch(task *config.TaskConfig, filename string) bool {
-	if task == nil || !task.SyncMetadata {
+	if task == nil || !task.HasCompanionSync() {
 		return false
 	}
-	base := filepath.Base(filename)
-	ext := strings.ToLower(filepath.Ext(base))
-	if ext == "" || ext == ".strm" {
-		return false
-	}
-	matched := false
-	for _, allowed := range task.MetadataExtensions {
-		if strings.EqualFold(ext, allowed) {
-			matched = true
-			break
-		}
-	}
-	if !matched {
-		return false
-	}
-	lowerBase := strings.ToLower(base)
-	for _, kw := range task.MetadataBlacklist {
-		if kw != "" && strings.Contains(lowerBase, strings.ToLower(kw)) {
-			return false
-		}
-	}
-	return true
+	return CompileTaskPlan(task).MatchesMetadata(filename)
 }
 
-// SyncLocalCompanionFile 同步单个本地伴生元数据文件（支持 copy 原子写入与 symlink 回退 copy）。
+// ResolveCompanionMode 解析伴生文件应采用的同步方式（copy / symlink）。
+// 若任务已启用对应分组则严格按该分组配置；若调用方在未开启开关时直接单文件调用（如单测），则按元数据默认方式兜底。
+func ResolveCompanionMode(task *config.TaskConfig, filename string) string {
+	if task == nil {
+		return config.MetadataModeCopy
+	}
+	plan := CompileTaskPlan(task)
+	if matched, mode := plan.CompanionMode(filename); matched {
+		return mode
+	}
+	base := path.Base(strings.ReplaceAll(filename, `\`, "/"))
+	ext := lowerExtASCII(path.Ext(base))
+	if _, ok := plan.SubExts[ext]; ok && task.SyncSubtitles {
+		return plan.SubMode
+	}
+	return task.EffectiveMetadataMode()
+}
+
+// SyncCompanionSymlinkTracked 创建或增量校验单个伴生文件的软链接（支持本地与所有直连数据源）。
+// 当目标文件系统不支持符号链接或原子替换失败时，返回 fallbackCopy=true，由调用方按源类型回退本地复制或远程下载。
+func (w *Writer) SyncCompanionSymlinkTracked(
+	task *config.TaskConfig,
+	linkTarget, relPath, fileID string,
+	srcSize, srcModTime int64,
+	existing *store.MetadataRecord,
+	dryRun bool,
+) (synced bool, dstPath string, dstSize int64, dstMtimeNS int64, fallbackCopy bool, err error) {
+	dstPath, err = ComputeCompanionPath(task, relPath)
+	if err != nil {
+		return false, "", 0, 0, false, err
+	}
+	linkTarget = strings.TrimSpace(linkTarget)
+	if linkTarget == "" || strings.ContainsAny(linkTarget, "\r\n\x00") {
+		return false, dstPath, 0, 0, true, fmt.Errorf("无效的伴生软链接目标路径: %q", linkTarget)
+	}
+	if fi, statErr := os.Lstat(dstPath); statErr == nil {
+		if !task.MetadataOverwrite {
+			return false, dstPath, fi.Size(), fi.ModTime().UnixNano(), false, nil
+		}
+		isSymlink := fi.Mode()&os.ModeSymlink != 0
+		modeMatches := false
+		if isSymlink {
+			if target, rErr := os.Readlink(dstPath); rErr == nil && target == linkTarget {
+				modeMatches = true
+			}
+		}
+		if modeMatches && existing != nil && existing.Status == store.MetaStatusSynced &&
+			existing.FileID == fileID &&
+			(srcSize == 0 || existing.SrcSize == srcSize) &&
+			(srcModTime == 0 || existing.SrcModTime == srcModTime) &&
+			existing.DstSize == fi.Size() && existing.DstMtimeNS == fi.ModTime().UnixNano() {
+			return false, dstPath, fi.Size(), fi.ModTime().UnixNano(), false, nil
+		}
+	}
+	if dryRun {
+		return true, dstPath, srcSize, 0, false, nil
+	}
+	dir := filepath.Dir(dstPath)
+	if err := w.EnsureDir(dir); err != nil {
+		return false, dstPath, 0, 0, false, err
+	}
+	tmpLink := filepath.Join(dir, nextTempName())
+	sErr := os.Symlink(linkTarget, tmpLink)
+	if sErr != nil && os.IsNotExist(sErr) {
+		w.InvalidateDir(dir)
+		if mkErr := w.EnsureDir(dir); mkErr == nil {
+			sErr = os.Symlink(linkTarget, tmpLink)
+		}
+	}
+	if sErr != nil {
+		return false, dstPath, 0, 0, true, sErr
+	}
+	if rErr := os.Rename(tmpLink, dstPath); rErr != nil {
+		_ = os.Remove(tmpLink)
+		return false, dstPath, 0, 0, true, rErr
+	}
+	if fi, lErr := os.Lstat(dstPath); lErr == nil {
+		return true, dstPath, fi.Size(), fi.ModTime().UnixNano(), false, nil
+	}
+	return true, dstPath, 0, 0, false, nil
+}
+
+// SyncLocalCompanionFile 同步单个本地伴生元数据/字幕文件（支持 copy 原子写入与 symlink 回退 copy）。
 func (w *Writer) SyncLocalCompanionFile(task *config.TaskConfig, srcFile, relPath string, dryRun bool) (synced bool, err error) {
 	synced, _, _, _, err = w.SyncLocalCompanionFileTracked(task, srcFile, relPath, 0, 0, nil, dryRun)
 	return synced, err
@@ -125,6 +186,18 @@ func (w *Writer) SyncLocalCompanionFileTracked(
 	existing *store.MetadataRecord,
 	dryRun bool,
 ) (synced bool, dstPath string, dstSize int64, dstMtimeNS int64, err error) {
+	wantSymlink := ResolveCompanionMode(task, relPath) == config.MetadataModeSymlink
+	if wantSymlink {
+		linkTarget := CompileTaskPlan(task).ResolveCompanionSymlinkTarget(srcFile)
+		var fallback bool
+		synced, dstPath, dstSize, dstMtimeNS, fallback, err = w.SyncCompanionSymlinkTracked(
+			task, linkTarget, relPath, "", srcSize, srcModTime, existing, dryRun,
+		)
+		if !fallback {
+			return synced, dstPath, dstSize, dstMtimeNS, err
+		}
+		// 跨分区或挂载不支持软链/原子替换失败时保留原文件并回退原子复制
+	}
 	dstPath, err = ComputeCompanionPath(task, relPath)
 	if err != nil {
 		return false, "", 0, 0, err
@@ -134,18 +207,7 @@ func (w *Writer) SyncLocalCompanionFileTracked(
 			return false, dstPath, fi.Size(), fi.ModTime().UnixNano(), nil
 		}
 		isSymlink := fi.Mode()&os.ModeSymlink != 0
-		wantSymlink := task.MetadataMode == config.MetadataModeSymlink
-		modeMatches := true
-		if wantSymlink {
-			if !isSymlink {
-				modeMatches = false
-			} else if target, rErr := os.Readlink(dstPath); rErr != nil || target != srcFile {
-				modeMatches = false
-			}
-		} else if isSymlink {
-			modeMatches = false
-		}
-		if modeMatches && existing != nil && existing.Status == store.MetaStatusSynced &&
+		if !isSymlink && existing != nil && existing.Status == store.MetaStatusSynced &&
 			srcSize > 0 && existing.SrcSize == srcSize && existing.SrcModTime == srcModTime &&
 			existing.DstSize == fi.Size() && existing.DstMtimeNS == fi.ModTime().UnixNano() {
 			return false, dstPath, fi.Size(), fi.ModTime().UnixNano(), nil
@@ -157,26 +219,6 @@ func (w *Writer) SyncLocalCompanionFileTracked(
 	dir := filepath.Dir(dstPath)
 	if err := w.EnsureDir(dir); err != nil {
 		return false, dstPath, 0, 0, err
-	}
-	if task.MetadataMode == config.MetadataModeSymlink {
-		tmpLink := filepath.Join(dir, nextTempName())
-		sErr := os.Symlink(srcFile, tmpLink)
-		if sErr != nil && os.IsNotExist(sErr) {
-			w.InvalidateDir(dir)
-			if mkErr := w.EnsureDir(dir); mkErr == nil {
-				sErr = os.Symlink(srcFile, tmpLink)
-			}
-		}
-		if sErr == nil {
-			if rErr := os.Rename(tmpLink, dstPath); rErr == nil {
-				if fi, lErr := os.Lstat(dstPath); lErr == nil {
-					return true, dstPath, fi.Size(), fi.ModTime().UnixNano(), nil
-				}
-				return true, dstPath, 0, 0, nil
-			}
-			_ = os.Remove(tmpLink)
-		}
-		// 跨分区或挂载不支持软链/原子替换失败时保留原文件并回退原子复制
 	}
 	dstSize, dstMtimeNS, err = w.WriteStreamAtomicStat(dstPath, func(dst io.Writer) error {
 		in, oErr := os.Open(srcFile)
@@ -195,7 +237,7 @@ func (w *Writer) SyncLocalCompanionFileTracked(
 
 // SyncLocalDirCompanions 扫描某个本地视频所在目录并同步其伴生文件（供单文件事件 / 刮削事件复用）。
 func (w *Writer) SyncLocalDirCompanions(task *config.TaskConfig, srcDir string, dryRun bool) (synced int64, errs []error) {
-	if task == nil || !task.SyncMetadata {
+	if task == nil || !task.HasCompanionSync() {
 		return 0, nil
 	}
 	f, err := os.Open(srcDir)

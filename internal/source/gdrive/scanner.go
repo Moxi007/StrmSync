@@ -259,7 +259,7 @@ func (p *Provider) scanFullSharedFlat(
 		NextChangeToken: startToken,
 	}
 	videoExts := buildExtSet(task.Extensions, config.DefaultVideoExtensions)
-	metaExts := buildExtSet(task.MetadataExtensions, config.DefaultMetadataExtensions)
+	metaExts := buildExtSet(task.ActiveCompanionExtensions(), nil)
 	excludeKWs := buildLowerKeywords(task.ExcludeKeywords)
 
 	var listErrors atomic.Int64
@@ -1160,7 +1160,7 @@ func (p *Provider) scanSharedFoldersParallelFiles(
 		NextChangeToken: startToken,
 	}
 	videoExts := buildExtSet(task.Extensions, config.DefaultVideoExtensions)
-	metaExts := buildExtSet(task.MetadataExtensions, config.DefaultMetadataExtensions)
+	metaExts := buildExtSet(task.ActiveCompanionExtensions(), nil)
 	excludeKWs := buildLowerKeywords(task.ExcludeKeywords)
 
 	nodes := make([]folderNode, 0, len(reachable))
@@ -1266,7 +1266,7 @@ func (p *Provider) scanFullBatchedBFS(
 		NextChangeToken: startToken,
 	}
 	videoExts := buildExtSet(task.Extensions, config.DefaultVideoExtensions)
-	metaExts := buildExtSet(task.MetadataExtensions, config.DefaultMetadataExtensions)
+	metaExts := buildExtSet(task.ActiveCompanionExtensions(), nil)
 	excludeKWs := buildLowerKeywords(task.ExcludeKeywords)
 
 	workers := cfg.ParallelWorkers
@@ -1940,7 +1940,7 @@ func (p *Provider) scanIncremental(
 		FolderID: res.FolderID,
 	}
 	videoExts := buildExtSet(task.Extensions, config.DefaultVideoExtensions)
-	metaExts := buildExtSet(task.MetadataExtensions, config.DefaultMetadataExtensions)
+	metaExts := buildExtSet(task.ActiveCompanionExtensions(), nil)
 	excludeKWs := buildLowerKeywords(task.ExcludeKeywords)
 
 	pageToken := initialToken
@@ -2717,7 +2717,17 @@ func buildDriveEntryNormalized(task *config.TaskConfig, f driveFile, relDir stri
 		return source.Entry{}, false
 	}
 	isVideo := videoExts[ext]
-	isMeta := !isVideo && task.SyncMetadata && metaExts[ext]
+	isMeta := !isVideo && task.HasCompanionSync() && metaExts[ext]
+	if isMeta && len(task.MetadataBlacklist) > 0 {
+		lowerName := strings.ToLower(f.Name)
+		for _, kw := range task.MetadataBlacklist {
+			k := strings.ToLower(strings.TrimSpace(kw))
+			if k != "" && strings.Contains(lowerName, k) {
+				isMeta = false
+				break
+			}
+		}
+	}
 	if !isVideo && !isMeta {
 		return source.Entry{}, false
 	}

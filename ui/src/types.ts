@@ -33,6 +33,9 @@ export interface TaskConfig {
   sync_metadata: boolean
   metadata_extensions?: string[]
   metadata_mode?: 'copy' | 'symlink' | string
+  sync_subtitles: boolean
+  subtitle_extensions?: string[]
+  subtitle_mode?: 'copy' | 'symlink' | string
   metadata_overwrite: boolean
   metadata_blacklist?: string[]
   gc: GCConfig

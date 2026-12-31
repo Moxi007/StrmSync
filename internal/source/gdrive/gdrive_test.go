@@ -2941,3 +2941,29 @@ func TestSharedDriveSubtreeParallelORBatchAndHugeRootParallelFiles(t *testing.T)
 		}
 	})
 }
+
+func TestGDriveMetadataBlacklistAppliedBeforeCollision(t *testing.T) {
+	task := &config.TaskConfig{
+		ID:                 "t-gd-bl",
+		Name:               "GDriveBlacklist",
+		Enabled:            true,
+		SourceType:         config.SourceTypeGDrive,
+		Src:                "/mnt/rclone/media",
+		Dst:                filepath.Join(t.TempDir(), "dst"),
+		Extensions:         []string{".mkv"},
+		SyncMetadata:       true,
+		MetadataExtensions: []string{".nfo"},
+		MetadataBlacklist:  []string{"ss"},
+	}
+	videoExts := buildExtSet(task.Extensions, config.DefaultVideoExtensions)
+	metaExts := buildExtSet(task.ActiveCompanionExtensions(), nil)
+
+	// Movie.ss.nfo 命中黑名单 ss，必须在碰撞判定前被直接过滤；Movie.ß.nfo 未命中黑名单应正常产出
+	if _, ok := buildDriveEntryNormalized(task, driveFile{ID: "fid-ss", Name: "Movie.ss.nfo", Size: "120"}, "Movies", videoExts, metaExts); ok {
+		t.Fatal("命中 MetadataBlacklist 的伴生文件不应产出候选条目")
+	}
+	entry, ok := buildDriveEntryNormalized(task, driveFile{ID: "fid-sharp-s", Name: "Movie.ß.nfo", Size: "120"}, "Movies", videoExts, metaExts)
+	if !ok || !entry.IsMetadata || entry.FileID != "fid-sharp-s" {
+		t.Fatalf("未命中黑名单的 Movie.ß.nfo 应正常产出: ok=%v entry=%+v", ok, entry)
+	}
+}

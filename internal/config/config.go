@@ -65,6 +65,14 @@ var DefaultVideoExtensions = []string{
 
 var DefaultMetadataExtensions = []string{
 	".nfo", ".jpg", ".jpeg", ".png", ".webp",
+}
+
+var DefaultSubtitleExtensions = []string{
+	".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt", ".sup",
+}
+
+var DefaultCompanionExtensions = []string{
+	".nfo", ".jpg", ".jpeg", ".png", ".webp",
 	".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt", ".sup",
 }
 
@@ -242,11 +250,165 @@ type TaskConfig struct {
 	StrictVerify            bool          `json:"strict_verify,omitempty"`             // 为 true 时跳过三元免读快路径，始终逐字节读取比对目标 .strm
 	UnsafeTombstoneTTLHours int           `json:"unsafe_tombstone_ttl_hours,omitempty"` // 非安全可选：远程挂载盘 tombstone 最长保留小时数（默认 0 禁用自动过期）
 	SyncMetadata            bool          `json:"sync_metadata"`
-	MetadataExtensions []string      `json:"metadata_extensions,omitempty"`
-	MetadataMode       string        `json:"metadata_mode,omitempty"` // copy | symlink
-	MetadataOverwrite  bool          `json:"metadata_overwrite"`
-	MetadataBlacklist  []string      `json:"metadata_blacklist,omitempty"`
-	GC                 GCConfig      `json:"gc"`
+	MetadataExtensions      []string      `json:"metadata_extensions,omitempty"`
+	MetadataMode            string        `json:"metadata_mode,omitempty"` // copy | symlink
+	SyncSubtitles           bool          `json:"sync_subtitles"`
+	SubtitleExtensions      []string      `json:"subtitle_extensions,omitempty"`
+	SubtitleMode            string        `json:"subtitle_mode,omitempty"` // copy | symlink
+	MetadataOverwrite       bool          `json:"metadata_overwrite"`
+	MetadataBlacklist       []string      `json:"metadata_blacklist,omitempty"`
+	GC                      GCConfig      `json:"gc"`
+}
+
+// UnmarshalJSON 反序列化 TaskConfig，并对未拆分字幕的旧版任务配置执行向后兼容迁移：
+// 当原始 JSON 不含 sync_subtitles / subtitle_extensions / subtitle_mode 时，
+// 若旧 metadata_extensions 为空或包含默认字幕扩展名，则自动拆出字幕配置并继承原同步开关与方式。
+func (t *TaskConfig) UnmarshalJSON(data []byte) error {
+	type rawTaskConfig TaskConfig
+	var raw rawTaskConfig
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*t = TaskConfig(raw)
+
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil || fields == nil {
+		return nil
+	}
+	_, hasSyncSub := fields["sync_subtitles"]
+	_, hasSubExts := fields["subtitle_extensions"]
+	_, hasSubMode := fields["subtitle_mode"]
+	if hasSyncSub || hasSubExts || hasSubMode {
+		return nil
+	}
+
+	subDefaults := make(map[string]bool, len(DefaultSubtitleExtensions))
+	for _, e := range DefaultSubtitleExtensions {
+		subDefaults[strings.ToLower(e)] = true
+	}
+
+	legacyMode := strings.ToLower(strings.TrimSpace(t.MetadataMode))
+	if legacyMode != MetadataModeSymlink {
+		legacyMode = MetadataModeCopy
+	}
+
+	if len(t.MetadataExtensions) == 0 {
+		t.MetadataExtensions = append([]string(nil), DefaultMetadataExtensions...)
+		t.SubtitleExtensions = append([]string(nil), DefaultSubtitleExtensions...)
+		if t.SyncMetadata {
+			t.SyncSubtitles = true
+			t.SubtitleMode = legacyMode
+		}
+		return nil
+	}
+
+	var metaPart, subPart []string
+	seenMeta := make(map[string]bool)
+	seenSub := make(map[string]bool)
+	for _, item := range t.MetadataExtensions {
+		for _, part := range strings.Split(item, ",") {
+			ext := strings.ToLower(strings.TrimSpace(part))
+			if ext == "" {
+				continue
+			}
+			if !strings.HasPrefix(ext, ".") {
+				ext = "." + ext
+			}
+			if subDefaults[ext] {
+				if !seenSub[ext] {
+					seenSub[ext] = true
+					subPart = append(subPart, ext)
+				}
+			} else {
+				if !seenMeta[ext] {
+					seenMeta[ext] = true
+					metaPart = append(metaPart, ext)
+				}
+			}
+		}
+	}
+
+	if len(subPart) > 0 {
+		t.SubtitleExtensions = subPart
+		t.SubtitleMode = legacyMode
+		if t.SyncMetadata {
+			t.SyncSubtitles = true
+		}
+		if len(metaPart) > 0 {
+			t.MetadataExtensions = metaPart
+		} else {
+			// 旧任务仅在 metadata_extensions 中配置了字幕扩展名：迁入字幕分组，避免意外同步默认元数据
+			t.SyncMetadata = false
+			t.MetadataExtensions = append([]string(nil), DefaultMetadataExtensions...)
+		}
+	} else {
+		t.SyncSubtitles = false
+		t.SubtitleExtensions = append([]string(nil), DefaultSubtitleExtensions...)
+	}
+	return nil
+}
+
+// HasCompanionSync 返回任务是否启用了元数据或字幕任一伴生同步。
+func (t *TaskConfig) HasCompanionSync() bool {
+	return t != nil && (t.SyncMetadata || t.SyncSubtitles)
+}
+
+// EffectiveMetadataExtensions 返回生效的元数据扩展名列表（为空时回退默认元数据扩展名）。
+func (t *TaskConfig) EffectiveMetadataExtensions() []string {
+	if t == nil || len(t.MetadataExtensions) == 0 {
+		return DefaultMetadataExtensions
+	}
+	return t.MetadataExtensions
+}
+
+// EffectiveSubtitleExtensions 返回生效的字幕扩展名列表（为空时回退默认字幕扩展名）。
+func (t *TaskConfig) EffectiveSubtitleExtensions() []string {
+	if t == nil || len(t.SubtitleExtensions) == 0 {
+		return DefaultSubtitleExtensions
+	}
+	return t.SubtitleExtensions
+}
+
+// ActiveCompanionExtensions 返回当前已启用伴生分组（元数据/字幕）的合并去重扩展名列表。
+func (t *TaskConfig) ActiveCompanionExtensions() []string {
+	if t == nil || (!t.SyncMetadata && !t.SyncSubtitles) {
+		return nil
+	}
+	var raw []string
+	if t.SyncMetadata {
+		raw = append(raw, t.EffectiveMetadataExtensions()...)
+	}
+	if t.SyncSubtitles {
+		raw = append(raw, t.EffectiveSubtitleExtensions()...)
+	}
+	return normalizeExts(raw, nil)
+}
+
+// AllCompanionExtensions 返回元数据与字幕扩展名的完整并集（用于 GC 清理历史伴生文件）。
+func (t *TaskConfig) AllCompanionExtensions() []string {
+	if t == nil {
+		return DefaultCompanionExtensions
+	}
+	var raw []string
+	raw = append(raw, t.EffectiveMetadataExtensions()...)
+	raw = append(raw, t.EffectiveSubtitleExtensions()...)
+	return normalizeExts(raw, DefaultCompanionExtensions)
+}
+
+// EffectiveMetadataMode 返回规范化后的元数据同步方式（copy 或 symlink）。
+func (t *TaskConfig) EffectiveMetadataMode() string {
+	if t != nil && strings.EqualFold(strings.TrimSpace(t.MetadataMode), MetadataModeSymlink) {
+		return MetadataModeSymlink
+	}
+	return MetadataModeCopy
+}
+
+// EffectiveSubtitleMode 返回规范化后的字幕同步方式（copy 或 symlink）。
+func (t *TaskConfig) EffectiveSubtitleMode() string {
+	if t != nil && strings.EqualFold(strings.TrimSpace(t.SubtitleMode), MetadataModeSymlink) {
+		return MetadataModeSymlink
+	}
+	return MetadataModeCopy
 }
 
 // Default 返回安全默认值配置。
@@ -337,6 +499,9 @@ func (c Config) Clone() Config {
 			}
 			if t.MetadataExtensions != nil {
 				cp.MetadataExtensions = append([]string(nil), t.MetadataExtensions...)
+			}
+			if t.SubtitleExtensions != nil {
+				cp.SubtitleExtensions = append([]string(nil), t.SubtitleExtensions...)
 			}
 			if t.MetadataBlacklist != nil {
 				cp.MetadataBlacklist = append([]string(nil), t.MetadataBlacklist...)
@@ -637,6 +802,11 @@ func (c *Config) Normalize() {
 		if t.MetadataMode != MetadataModeSymlink {
 			t.MetadataMode = MetadataModeCopy
 		}
+		t.SubtitleExtensions = normalizeExts(t.SubtitleExtensions, DefaultSubtitleExtensions)
+		t.SubtitleMode = strings.ToLower(strings.TrimSpace(t.SubtitleMode))
+		if t.SubtitleMode != MetadataModeSymlink {
+			t.SubtitleMode = MetadataModeCopy
+		}
 		t.MetadataBlacklist = normalizeTrimList(t.MetadataBlacklist)
 		if t.GC.MissThreshold < 0 {
 			t.GC.MissThreshold = 0
@@ -886,6 +1056,22 @@ func (c *Config) Validate() error {
 		for j, pm := range t.PathMappings {
 			if strings.TrimSpace(pm.From) == "" || strings.TrimSpace(pm.To) == "" {
 				return fmt.Errorf("任务 %s: 路径映射 #%d 的 from 与 to 均不能为空", t.Name, j+1)
+			}
+		}
+		if t.SyncMetadata && t.SyncSubtitles {
+			metaSet := make(map[string]bool, len(t.MetadataExtensions))
+			for _, ext := range t.MetadataExtensions {
+				metaSet[strings.ToLower(ext)] = true
+			}
+			var overlaps []string
+			for _, ext := range t.SubtitleExtensions {
+				low := strings.ToLower(ext)
+				if metaSet[low] {
+					overlaps = append(overlaps, low)
+				}
+			}
+			if len(overlaps) > 0 {
+				return fmt.Errorf("任务 %s: 元数据扩展名与字幕扩展名存在重叠 (%s)，请移除重复项以明确同步方式", t.Name, strings.Join(overlaps, ", "))
 			}
 		}
 		// 检查任务间 Dst 不能互相重叠/嵌套，避免彼此 GC 误删

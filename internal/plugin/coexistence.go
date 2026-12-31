@@ -384,7 +384,7 @@ func (p *Plugin) handleMediaScraped(ctx context.Context, payload map[string]any)
 	}
 	for i := range cfg.Tasks {
 		t := &cfg.Tasks[i]
-		if !t.Enabled || !t.SyncMetadata {
+		if !t.Enabled || !t.HasCompanionSync() {
 			continue
 		}
 		if !config.PathSameOrUnder(cleanTarget, t.Src) {

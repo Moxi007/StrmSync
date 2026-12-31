@@ -53,11 +53,11 @@ type scanFilters struct {
 func compileScanFilters(task *config.TaskConfig) scanFilters {
 	return scanFilters{
 		videoExts:       buildExtSet(task.Extensions, config.DefaultVideoExtensions),
-		metaExts:        buildExtSet(task.MetadataExtensions, config.DefaultMetadataExtensions),
+		metaExts:        buildExtSet(task.ActiveCompanionExtensions(), nil),
 		excludeKeywords: buildLowerKeywords(task.ExcludeKeywords),
 		metaBlacklist:   buildLowerKeywords(task.MetadataBlacklist),
 		minBytes:        task.MinFileSizeBytes(),
-		syncMetadata:    task.SyncMetadata,
+		syncMetadata:    task.HasCompanionSync(),
 	}
 }
 

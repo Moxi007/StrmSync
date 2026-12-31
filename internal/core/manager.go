@@ -661,11 +661,12 @@ func (m *Manager) executeTask(ctx context.Context, cfg config.Config, task *conf
 	defer videoPool.Close()
 
 	var metaEG errgroup.Group
-	metaWorkers := cfg.Workers
+	metaWorkers := max(1, cfg.Workers)
+	metaEG.SetLimit(metaWorkers)
+	var remoteDlSem chan struct{}
 	if metaDownloader != nil || taskCopy.SourceType != config.SourceTypeLocal {
-		metaWorkers = min(cfg.Workers, 4)
+		remoteDlSem = make(chan struct{}, max(1, min(cfg.Workers, 4)))
 	}
-	metaEG.SetLimit(max(1, metaWorkers))
 
 	// 按目录聚批伴生元数据条目（送入独立 metaEG 池，不阻塞主车道）
 	const metaBatchMax = 128
@@ -681,7 +682,7 @@ func (m *Manager) executeTask(ctx context.Context, cfg config.Config, task *conf
 		metaEG.Go(func() error {
 			m.processMetadataDirBatch(
 				ctx, plan, batch, scanRev, opts.DryRun,
-				metaDownloader, writer, batcher, run,
+				metaDownloader, remoteDlSem, writer, batcher, run,
 				taskMu, metaLimiter, &metaErrs,
 			)
 			return nil
@@ -1269,7 +1270,7 @@ func (m *Manager) processSingleVideoInBatch(
 	}
 
 	// 仅当数据源未在单遍扫描产出伴生元数据时，回退按目录同步（兼容自定义/测试本地 Provider）
-	if !providerEmitsMeta && task.SourceType == config.SourceTypeLocal && task.SyncMetadata {
+	if !providerEmitsMeta && task.SourceType == config.SourceTypeLocal && task.HasCompanionSync() {
 		srcDir := filepath.Dir(entry.SrcPath)
 		if _, already := localSyncedDirs.LoadOrStore(srcDir, struct{}{}); !already {
 			synced, errs := writer.SyncLocalDirCompanions(task, srcDir, dryRun)
@@ -1315,6 +1316,7 @@ func (m *Manager) processMetadataDirBatch(
 	scanRev int64,
 	dryRun bool,
 	dl source.MetadataDownloader,
+	remoteDlSem chan struct{},
 	writer *Writer,
 	batcher *dbBatcher,
 	run *activeRun,
@@ -1328,6 +1330,23 @@ func (m *Manager) processMetadataDirBatch(
 		relPaths[i] = e.RelPath
 	}
 	existingMap, _ := m.store.GetMetadataByRelPaths(ctx, task.ID, relPaths)
+
+	acquireRemoteSem := func() bool {
+		if remoteDlSem == nil {
+			return true
+		}
+		select {
+		case remoteDlSem <- struct{}{}:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	releaseRemoteSem := func() {
+		if remoteDlSem != nil {
+			<-remoteDlSem
+		}
+	}
 
 	for _, e := range batch {
 		if ctx.Err() != nil {
@@ -1344,6 +1363,10 @@ func (m *Manager) processMetadataDirBatch(
 			existing = &rc
 		}
 		scope, ownerRel := ClassifyCompanionScope(e.RelPath)
+		_, compMode := plan.CompanionMode(e.RelPath)
+		if compMode == "" {
+			compMode = ResolveCompanionMode(task, e.RelPath)
+		}
 
 		var (
 			synced     bool
@@ -1352,21 +1375,48 @@ func (m *Manager) processMetadataDirBatch(
 			dstMtimeNS int64
 			syncErr    error
 		)
-		taskMu.RLock()
 		if task.SourceType != config.SourceTypeLocal {
-			if dl == nil {
-				syncErr = fmt.Errorf("远程数据源 %s 未实现伴生下载接口", task.SourceType)
-			} else {
-				synced, dstPath, dstSize, dstMtimeNS, syncErr = writer.SyncRemoteCompanionFileTracked(
-					ctx, dl, task, e.FileID, e.RelPath, e.Size, e.ModTime, existing, dryRun,
+			if compMode == config.MetadataModeSymlink {
+				linkTarget := plan.ResolveCompanionSymlinkTarget(e.SrcPath)
+				var fallbackCopy bool
+				taskMu.RLock()
+				synced, dstPath, dstSize, dstMtimeNS, fallbackCopy, syncErr = writer.SyncCompanionSymlinkTracked(
+					task, linkTarget, e.RelPath, e.FileID, e.Size, e.ModTime, existing, dryRun,
 				)
+				taskMu.RUnlock()
+				if fallbackCopy && dl != nil {
+					if !acquireRemoteSem() {
+						return
+					}
+					taskMu.RLock()
+					synced, dstPath, dstSize, dstMtimeNS, syncErr = writer.SyncRemoteCompanionFileTracked(
+						ctx, dl, task, e.FileID, e.RelPath, e.Size, e.ModTime, existing, dryRun,
+					)
+					taskMu.RUnlock()
+					releaseRemoteSem()
+				}
+			} else {
+				if dl == nil {
+					syncErr = fmt.Errorf("远程数据源 %s 未实现伴生下载接口", task.SourceType)
+				} else {
+					if !acquireRemoteSem() {
+						return
+					}
+					taskMu.RLock()
+					synced, dstPath, dstSize, dstMtimeNS, syncErr = writer.SyncRemoteCompanionFileTracked(
+						ctx, dl, task, e.FileID, e.RelPath, e.Size, e.ModTime, existing, dryRun,
+					)
+					taskMu.RUnlock()
+					releaseRemoteSem()
+				}
 			}
 		} else {
+			taskMu.RLock()
 			synced, dstPath, dstSize, dstMtimeNS, syncErr = writer.SyncLocalCompanionFileTracked(
 				task, e.SrcPath, e.RelPath, e.Size, e.ModTime, existing, dryRun,
 			)
+			taskMu.RUnlock()
 		}
-		taskMu.RUnlock()
 
 		now := time.Now().Unix()
 		if syncErr != nil {
@@ -1640,7 +1690,7 @@ func (m *Manager) HandleSingleLocalFile(ctx context.Context, task *config.TaskCo
 		taskMu.Unlock()
 		return false, err
 	}
-	if task.SyncMetadata {
+	if task.HasCompanionSync() {
 		_, _ = writer.SyncLocalDirCompanions(task, filepath.Dir(cleanSrc), false)
 	}
 	now := time.Now().Unix()
@@ -1667,10 +1717,10 @@ func (m *Manager) HandleSingleLocalFile(ctx context.Context, task *config.TaskCo
 	return written, nil
 }
 
-// HandleMediaScraped 响应 MP media.scraped 事件，对命中挂载盘任务的目录补同步伴生 NFO/海报。
+// HandleMediaScraped 响应 MP media.scraped 事件，对命中挂载盘任务的目录补同步伴生 NFO/海报/字幕。
 func (m *Manager) HandleMediaScraped(ctx context.Context, task *config.TaskConfig, targetPath string) (int64, error) {
 	cleanTarget := config.CleanPosixPath(targetPath)
-	if !task.SyncMetadata || !config.PathSameOrUnder(cleanTarget, task.Src) {
+	if !task.HasCompanionSync() || !config.PathSameOrUnder(cleanTarget, task.Src) {
 		return 0, nil
 	}
 	fi, err := os.Stat(cleanTarget)

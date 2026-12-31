@@ -19,6 +19,7 @@ import type {
 } from '../types'
 import {
   DEFAULT_METADATA_EXTENSIONS,
+  DEFAULT_SUBTITLE_EXTENSIONS,
   DEFAULT_VIDEO_EXTENSIONS,
   cloneTask,
   errText,
@@ -72,6 +73,13 @@ export default function TaskModal({
       base.metadata_extensions && base.metadata_extensions.length
         ? base.metadata_extensions
         : DEFAULT_METADATA_EXTENSIONS,
+    ),
+  )
+  const [subExtText, setSubExtText] = useState(
+    joinList(
+      base.subtitle_extensions && base.subtitle_extensions.length
+        ? base.subtitle_extensions
+        : DEFAULT_SUBTITLE_EXTENSIONS,
     ),
   )
   const [metaBlacklistText, setMetaBlacklistText] = useState(joinList(base.metadata_blacklist))
@@ -176,7 +184,6 @@ export default function TaskModal({
   const handleSourceTypeChange = (next: string) => {
     patch({
       source_type: next,
-      metadata_mode: next === 'local' ? draft.metadata_mode || 'copy' : 'copy',
       follow_symlinks: next === 'local' ? draft.follow_symlinks : false,
       gdrive_scan_mode: next === 'gdrive' ? draft.gdrive_scan_mode || 'auto' : 'auto',
     })
@@ -270,6 +277,23 @@ export default function TaskModal({
       return
     }
 
+    const metaExts = parseList(metaExtText)
+    const subExts = parseList(subExtText)
+    if (draft.sync_metadata && draft.sync_subtitles) {
+      const normExt = (raw: string) => {
+        const s = raw.trim().toLowerCase()
+        return s.startsWith('.') ? s : `.${s}`
+      }
+      const effMeta = (metaExts.length ? metaExts : DEFAULT_METADATA_EXTENSIONS).map(normExt)
+      const effSub = (subExts.length ? subExts : DEFAULT_SUBTITLE_EXTENSIONS).map(normExt)
+      const metaSet = new Set(effMeta)
+      const overlaps = effSub.filter((ext) => metaSet.has(ext))
+      if (overlaps.length > 0) {
+        setFormError(`元数据扩展名与字幕扩展名存在重叠（${overlaps.join(', ')}），请移除重复项以明确同步方式`)
+        return
+      }
+    }
+
     const payload: TaskConfig = {
       ...draft,
       source_type: sourceType,
@@ -284,8 +308,11 @@ export default function TaskModal({
       follow_symlinks: isLocal ? draft.follow_symlinks : false,
       schedule: schedule.trim(),
       gdrive_scan_mode: isGDrive ? draft.gdrive_scan_mode || 'auto' : 'auto',
-      metadata_extensions: parseList(metaExtText),
-      metadata_mode: isLocal ? draft.metadata_mode || 'copy' : 'copy',
+      metadata_extensions: metaExts,
+      metadata_mode: draft.metadata_mode === 'symlink' ? 'symlink' : 'copy',
+      sync_subtitles: Boolean(draft.sync_subtitles),
+      subtitle_extensions: subExts,
+      subtitle_mode: draft.subtitle_mode === 'symlink' ? 'symlink' : 'copy',
       metadata_blacklist: parseList(metaBlacklistText),
       gc: {
         ...draft.gc,
@@ -727,45 +754,91 @@ export default function TaskModal({
       </section>
 
       <section className="ss-form-section">
-        <h4 className="ss-form-section-title">伴生元数据同步</h4>
+        <h4 className="ss-form-section-title">伴生元数据与字幕</h4>
         <SettingRow
-          title="同步伴生元数据"
-          description="随视频同步字幕、NFO、海报等伴生文件"
+          title="同步元数据"
+          description="随视频同步 NFO、海报、封面等元数据文件"
           control={
             <Switch
               checked={draft.sync_metadata}
               onChange={(v) => patch({ sync_metadata: v })}
-              label="同步伴生元数据"
+              label="同步元数据"
             />
           }
         />
         {draft.sync_metadata ? (
+          <div className="ss-grid-2">
+            <Field label="元数据扩展名（逗号分隔）" hint="留空使用默认 NFO / 图片扩展名">
+              <input
+                className="ss-input ss-mono"
+                value={metaExtText}
+                onChange={(e) => setMetaExtText(e.target.value)}
+                placeholder=".nfo, .jpg, .png, .webp"
+              />
+            </Field>
+            <Field label="元数据同步方式">
+              <select
+                className="ss-select"
+                value={draft.metadata_mode === 'symlink' ? 'symlink' : 'copy'}
+                onChange={(e) => patch({ metadata_mode: e.target.value })}
+              >
+                <option value="copy">copy（复制文件）</option>
+                <option value="symlink">symlink（创建软链接）</option>
+              </select>
+            </Field>
+          </div>
+        ) : null}
+
+        <SettingRow
+          title="同步字幕"
+          description="随视频同步外挂字幕文件，可独立选择复制或软链接"
+          control={
+            <Switch
+              checked={Boolean(draft.sync_subtitles)}
+              onChange={(v) => patch({ sync_subtitles: v })}
+              label="同步字幕"
+            />
+          }
+        />
+        {draft.sync_subtitles ? (
+          <div className="ss-grid-2">
+            <Field label="字幕扩展名（逗号分隔）" hint="留空使用默认字幕扩展名">
+              <input
+                className="ss-input ss-mono"
+                value={subExtText}
+                onChange={(e) => setSubExtText(e.target.value)}
+                placeholder=".srt, .ass, .ssa, .sub, .idx, .vtt, .sup"
+              />
+            </Field>
+            <Field label="字幕同步方式">
+              <select
+                className="ss-select"
+                value={draft.subtitle_mode === 'symlink' ? 'symlink' : 'copy'}
+                onChange={(e) => patch({ subtitle_mode: e.target.value })}
+              >
+                <option value="copy">copy（复制文件）</option>
+                <option value="symlink">symlink（创建软链接）</option>
+              </select>
+            </Field>
+          </div>
+        ) : null}
+
+        {(draft.sync_metadata || draft.sync_subtitles) ? (
           <>
-            <div className="ss-grid-2">
-              <Field label="伴生扩展名（逗号分隔）" hint="留空使用默认字幕 / NFO / 图片扩展名">
-                <input
-                  className="ss-input ss-mono"
-                  value={metaExtText}
-                  onChange={(e) => setMetaExtText(e.target.value)}
-                  placeholder=".nfo, .jpg, .srt"
-                />
-              </Field>
-              {isLocal ? (
-                <Field label="伴生写入方式">
-                  <select
-                    className="ss-select"
-                    value={draft.metadata_mode || 'copy'}
-                    onChange={(e) => patch({ metadata_mode: e.target.value })}
-                  >
-                    <option value="copy">copy（复制文件）</option>
-                    <option value="symlink">symlink（创建软链接）</option>
-                  </select>
-                </Field>
-              ) : null}
-            </div>
+            {!isLocal &&
+            ((draft.sync_metadata && draft.metadata_mode === 'symlink') ||
+              (draft.sync_subtitles && draft.subtitle_mode === 'symlink')) ? (
+              <div className="ss-note">
+                <AlertTriangle size={16} className="ss-note-icon" />
+                <div className="ss-note-body">
+                  直连源使用软链接时，链接将指向任务源路径（应用路径映射后），需确保 Emby / Jellyfin
+                  容器能以相同路径访问挂载盘；目标盘不支持软链接时将自动回退复制。
+                </div>
+              </div>
+            ) : null}
             <SettingRow
               title="覆盖已存在伴生文件"
-              description="关闭时跳过目标位置已存在的伴生文件"
+              description="元数据与字幕共用；关闭时跳过目标位置已存在的文件"
               control={
                 <Switch
                   checked={draft.metadata_overwrite}
@@ -774,7 +847,7 @@ export default function TaskModal({
                 />
               }
             />
-            <Field label="伴生黑名单关键词（逗号分隔）" hint="文件名包含关键词时不复制">
+            <Field label="伴生黑名单关键词（逗号分隔）" hint="元数据与字幕共用；文件名包含关键词时不处理">
               <input
                 className="ss-input"
                 value={metaBlacklistText}

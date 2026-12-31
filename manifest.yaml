@@ -3,7 +3,7 @@ runtime: binary
 id: StrmSync
 storage_namespace: StrmSync
 name: 多源 STRM 同步
-version: 1.1.0
+version: 1.1.1
 min_core_version: "1.0.15"
 description: 面向本地挂载盘（rclone / CD2 / OpenList）与 Google Drive（含共享硬盘与 Changes 增量）的高性能 STRM 生成、伴生元数据同步与安全 GC 插件，与 MoviePilot 原生 115 / 移动云盘 STRM 互补共存。
 author: Moxi007

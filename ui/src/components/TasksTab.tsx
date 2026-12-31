@@ -210,7 +210,8 @@ function TaskCard({
   const sourceType = (task.source_type || 'local').toLowerCase()
   const isGDrive = sourceType === 'gdrive'
   const isLocal = sourceType === 'local'
-  const metadataLabel = isLocal && task.metadata_mode === 'symlink' ? '软链' : '复制'
+  const metadataLabel = task.metadata_mode === 'symlink' ? '软链' : '复制'
+  const subtitleLabel = task.subtitle_mode === 'symlink' ? '软链' : '复制'
   const lastStatus = task.last_run ? historyStatusLabel(task.last_run.status) : null
   const [menuOpen, setMenuOpen] = useState(false)
   const rawId = useId()
@@ -456,7 +457,8 @@ function TaskCard({
             {sourceTypeLabel(sourceType)}
           </span>
           <span className="ss-badge">{task.mode === 'url' ? 'URL 模式' : '本地路径'}</span>
-          {task.sync_metadata ? <span className="ss-badge">伴生 · {metadataLabel}</span> : null}
+          {task.sync_metadata ? <span className="ss-badge">元数据 · {metadataLabel}</span> : null}
+          {task.sync_subtitles ? <span className="ss-badge">字幕 · {subtitleLabel}</span> : null}
           {running ? (
             <span className="ss-badge ss-badge--accent">
               <Loader2 size={11} className="ss-spin" />

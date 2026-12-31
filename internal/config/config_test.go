@@ -468,3 +468,148 @@ func TestDirectProvidersConfigNormalizeValidateAndSecretSanitize(t *testing.T) {
 		t.Fatalf("MaxRetries 负数回落或 0 保留异常: rc=%d ol=%d cd2=%d", neg.Rclone.MaxRetries, neg.OpenList.MaxRetries, neg.CloudDrive2.MaxRetries)
 	}
 }
+
+func TestTaskConfigMetadataAndSubtitleSplitMigration(t *testing.T) {
+	// 1. 旧版配置（无 sync_subtitles 字段）且 metadata_extensions 含混合扩展名：自动拆出字幕并继承 mode
+	legacyMixed := map[string]any{
+		"enabled": true,
+		"tasks": []any{
+			map[string]any{
+				"id":                  "t-legacy-mixed",
+				"name":                "LegacyMixed",
+				"enabled":             true,
+				"source_type":         "local",
+				"src":                 "/data/src",
+				"dst":                 "/data/dst",
+				"sync_metadata":       true,
+				"metadata_extensions": []any{".nfo", ".jpg", ".srt", ".ass"},
+				"metadata_mode":       "symlink",
+			},
+		},
+	}
+	cfgMixed := FromMap(legacyMixed)
+	tk := cfgMixed.Tasks[0]
+	if !tk.SyncMetadata || !tk.SyncSubtitles {
+		t.Fatalf("旧混合配置迁移后应同时开启元数据与字幕: meta=%v sub=%v", tk.SyncMetadata, tk.SyncSubtitles)
+	}
+	if tk.MetadataMode != MetadataModeSymlink || tk.SubtitleMode != MetadataModeSymlink {
+		t.Fatalf("旧混合配置应继承 symlink 模式: meta=%s sub=%s", tk.MetadataMode, tk.SubtitleMode)
+	}
+	if len(tk.MetadataExtensions) != 2 || tk.MetadataExtensions[0] != ".nfo" || tk.MetadataExtensions[1] != ".jpg" {
+		t.Fatalf("旧混合配置元数据扩展名拆分错误: %v", tk.MetadataExtensions)
+	}
+	if len(tk.SubtitleExtensions) != 2 || tk.SubtitleExtensions[0] != ".srt" || tk.SubtitleExtensions[1] != ".ass" {
+		t.Fatalf("旧混合配置字幕扩展名拆分错误: %v", tk.SubtitleExtensions)
+	}
+
+	// 2. 旧版配置仅启用且 metadata_extensions 为空（使用旧默认合集）：自动开启两者并填入各自默认值
+	legacyDefault := map[string]any{
+		"enabled": true,
+		"tasks": []any{
+			map[string]any{
+				"id":            "t-legacy-default",
+				"name":          "LegacyDefault",
+				"enabled":       true,
+				"source_type":   "openlist",
+				"src":           "/ol/src",
+				"dst":           "/ol/dst",
+				"sync_metadata": true,
+				"metadata_mode": "copy",
+			},
+		},
+	}
+	cfgDef := FromMap(legacyDefault)
+	tkDef := cfgDef.Tasks[0]
+	if !tkDef.SyncMetadata || !tkDef.SyncSubtitles {
+		t.Fatalf("旧默认合集配置迁移后应同时开启元数据与字幕: %+v", tkDef)
+	}
+	if len(tkDef.MetadataExtensions) != len(DefaultMetadataExtensions) || len(tkDef.SubtitleExtensions) != len(DefaultSubtitleExtensions) {
+		t.Fatalf("旧默认合集扩展名拆分错误: meta=%v sub=%v", tkDef.MetadataExtensions, tkDef.SubtitleExtensions)
+	}
+
+	// 3. 旧版配置明确仅配置 .nfo/.jpg：不应自动开启字幕
+	legacyMetaOnly := map[string]any{
+		"enabled": true,
+		"tasks": []any{
+			map[string]any{
+				"id":                  "t-legacy-meta",
+				"name":                "LegacyMetaOnly",
+				"enabled":             true,
+				"source_type":         "local",
+				"src":                 "/data/src",
+				"dst":                 "/data/dst",
+				"sync_metadata":       true,
+				"metadata_extensions": []any{".nfo", ".jpg"},
+			},
+		},
+	}
+	tkMetaOnly := FromMap(legacyMetaOnly).Tasks[0]
+	if !tkMetaOnly.SyncMetadata || tkMetaOnly.SyncSubtitles {
+		t.Fatalf("仅配置 .nfo/.jpg 的旧任务不应自动开启字幕: meta=%v sub=%v", tkMetaOnly.SyncMetadata, tkMetaOnly.SyncSubtitles)
+	}
+
+	// 4. 旧版配置明确仅配置 .srt：应迁入字幕分组且关闭元数据分组
+	legacySubOnly := map[string]any{
+		"enabled": true,
+		"tasks": []any{
+			map[string]any{
+				"id":                  "t-legacy-sub",
+				"name":                "LegacySubOnly",
+				"enabled":             true,
+				"source_type":         "local",
+				"src":                 "/data/src",
+				"dst":                 "/data/dst",
+				"sync_metadata":       true,
+				"metadata_extensions": []any{".srt"},
+				"metadata_mode":       "symlink",
+			},
+		},
+	}
+	tkSubOnly := FromMap(legacySubOnly).Tasks[0]
+	if tkSubOnly.SyncMetadata || !tkSubOnly.SyncSubtitles || tkSubOnly.SubtitleMode != MetadataModeSymlink {
+		t.Fatalf("仅配置 .srt 的旧任务应迁入字幕分组: %+v", tkSubOnly)
+	}
+
+	// 5. 新版显式配置（含 sync_subtitles 字段）：严格按配置保留，不触发旧迁移
+	explicitNew := map[string]any{
+		"enabled": true,
+		"tasks": []any{
+			map[string]any{
+				"id":                  "t-new",
+				"name":                "ExplicitNew",
+				"enabled":             true,
+				"source_type":         "clouddrive2",
+				"src":                 "/cd2/src",
+				"dst":                 "/cd2/dst",
+				"sync_metadata":       true,
+				"metadata_extensions": []any{".nfo", ".jpg"},
+				"metadata_mode":       "copy",
+				"sync_subtitles":      true,
+				"subtitle_extensions": []any{".srt", ".ass"},
+				"subtitle_mode":       "symlink",
+			},
+		},
+	}
+	tkNew := FromMap(explicitNew).Tasks[0]
+	if !tkNew.SyncMetadata || tkNew.MetadataMode != MetadataModeCopy ||
+		!tkNew.SyncSubtitles || tkNew.SubtitleMode != MetadataModeSymlink {
+		t.Fatalf("新版显式配置被意外改写: %+v", tkNew)
+	}
+	cloned := FromMap(explicitNew).Clone()
+	cloned.Tasks[0].SubtitleExtensions[0] = ".vtt"
+	if tkNew.SubtitleExtensions[0] != ".srt" {
+		t.Fatal("Clone 未深拷贝 SubtitleExtensions")
+	}
+
+	// 6. 同时开启元数据与字幕且扩展名重叠时 Validate 应报错；仅开启其中一项时不误报
+	overlapCfg := FromMap(explicitNew)
+	overlapCfg.Tasks[0].MetadataExtensions = []string{".nfo", ".srt"}
+	overlapCfg.Tasks[0].SubtitleExtensions = []string{".srt", ".ass"}
+	if err := overlapCfg.Validate(); err == nil || !strings.Contains(err.Error(), ".srt") {
+		t.Fatalf("元数据与字幕扩展名重叠时应拒绝保存并指出冲突扩展名，实际 err=%v", err)
+	}
+	overlapCfg.Tasks[0].SyncSubtitles = false
+	if err := overlapCfg.Validate(); err != nil {
+		t.Fatalf("仅开启元数据同步时不应因默认字幕扩展名误报重叠: %v", err)
+	}
+}

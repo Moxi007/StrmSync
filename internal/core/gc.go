@@ -88,7 +88,7 @@ func RunSafeGCWithSeen(
 	}
 
 	dstRoot := config.CleanPosixPath(task.Dst)
-	metaExtSet := buildAllowedMetaExtSet(task.MetadataExtensions)
+	metaExtSet := buildAllowedMetaExtSet(task.AllCompanionExtensions())
 
 	// 0. 崩溃恢复：优先收敛此前遗留的 gc_status='deleting' 记录（仅非 dryRun）
 	if !dryRun {
@@ -232,7 +232,7 @@ func RunSafeGCWithSeen(
 			ctx, st, task.ID, dstRoot, deletedPaths, scanRev,
 			task.GC.DeleteInvalidMetadata,
 			task.GC.CleanEmptyDirs,
-			task.MetadataExtensions,
+			task.AllCompanionExtensions(),
 		)
 		if taskMu != nil {
 			taskMu.Unlock()
@@ -737,7 +737,7 @@ func DeleteSingleEntryWithFallback(
 					}
 				}
 			}
-			_, _, cErrs := deleteRelatedCompanionsWithPaths(ctx, st, task.ID, dstRoot, strmPath, task.MetadataExtensions, trackedRemoved, metaMaxRev)
+			_, _, cErrs := deleteRelatedCompanionsWithPaths(ctx, st, task.ID, dstRoot, strmPath, task.AllCompanionExtensions(), trackedRemoved, metaMaxRev)
 			if len(cErrs) > 0 && firstCompErr == nil {
 				firstCompErr = cErrs[0]
 			}
@@ -747,7 +747,7 @@ func DeleteSingleEntryWithFallback(
 				ctx, st, task.ID, dstRoot, []string{strmPath}, metaMaxRev,
 				task.GC.DeleteInvalidMetadata,
 				task.GC.CleanEmptyDirs,
-				task.MetadataExtensions,
+				task.AllCompanionExtensions(),
 			)
 			if len(dErrs) > 0 && firstCompErr == nil {
 				firstCompErr = dErrs[0]
@@ -783,7 +783,7 @@ func DeleteSingleEntryWithFallback(
 func buildAllowedMetaExtSet(allowedExts []string) map[string]bool {
 	source := allowedExts
 	if len(source) == 0 {
-		source = config.DefaultMetadataExtensions
+		source = config.DefaultCompanionExtensions
 	}
 	extSet := make(map[string]bool, len(source))
 	for _, e := range source {
@@ -917,10 +917,12 @@ func deleteRelatedCompanionsFromEntries(
 
 	var candidatePaths []string
 	candidateNames := make(map[string]string)
+	symlinkCandidates := make(map[string]bool)
 	for _, d := range entries {
-		if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+		if d.IsDir() {
 			continue
 		}
+		isSymlink := d.Type()&os.ModeSymlink != 0
 		name := d.Name()
 		if _, gone := alreadyRemoved[name]; gone {
 			continue
@@ -939,6 +941,9 @@ func deleteRelatedCompanionsFromEntries(
 		full := config.CleanPosixPath(filepath.Join(dir, name))
 		candidatePaths = append(candidatePaths, full)
 		candidateNames[full] = name
+		if isSymlink {
+			symlinkCandidates[full] = true
+		}
 	}
 
 	if len(candidatePaths) == 0 {
@@ -980,6 +985,10 @@ func deleteRelatedCompanionsFromEntries(
 
 	for _, full := range candidatePaths {
 		if _, tracked := trackedByDst[full]; tracked {
+			continue
+		}
+		// 未经 metadata_index 登记的外部符号链接绝不删除
+		if symlinkCandidates[full] {
 			continue
 		}
 		if rErr := os.Remove(full); rErr == nil {
@@ -1167,6 +1176,7 @@ func cleanupOrphanDirsTracked(
 		}
 
 		var metaCandidates []string
+		symlinkCandidates := make(map[string]bool)
 		hasBlocker := false
 
 		for _, d := range entries {
@@ -1174,8 +1184,18 @@ func cleanupOrphanDirsTracked(
 			fullPath := config.CleanPosixPath(filepath.Join(cur, name))
 
 			if d.Type()&os.ModeSymlink != 0 {
-				hasBlocker = true
-				break
+				if !deleteOrphanMeta {
+					hasBlocker = true
+					break
+				}
+				ext := strings.ToLower(filepath.Ext(name))
+				if ext == "" || ext == ".strm" || !extSet[ext] {
+					hasBlocker = true
+					break
+				}
+				metaCandidates = append(metaCandidates, fullPath)
+				symlinkCandidates[fullPath] = true
+				continue
 			}
 			if d.IsDir() {
 				if !cleanEmptyDirs && isTrackedEmptyDir(fullPath) {
@@ -1205,7 +1225,8 @@ func cleanupOrphanDirsTracked(
 			continue
 		}
 
-		// 若候选伴生在 metadata_index 中已被更新版本刷新则视为阻断；否则先标记 deleting 再物理删除与条件提交
+		// 若候选伴生在 metadata_index 中已被更新版本刷新则视为阻断；
+		// 符号链接候选必须全部已在 metadata_index 登记（外部未知软链一律阻断，严禁误删）。
 		trackedByDst := make(map[string]store.MetadataRecord)
 		var trackedToDelete []store.MetadataRecord
 		if st != nil && taskID != "" && len(metaCandidates) > 0 {
@@ -1221,6 +1242,16 @@ func cleanupOrphanDirsTracked(
 						break
 					}
 					trackedToDelete = append(trackedToDelete, r)
+				}
+			}
+		} else if len(symlinkCandidates) > 0 {
+			hasBlocker = true
+		}
+		if !hasBlocker && len(symlinkCandidates) > 0 {
+			for symPath := range symlinkCandidates {
+				if _, tracked := trackedByDst[symPath]; !tracked {
+					hasBlocker = true
+					break
 				}
 			}
 		}

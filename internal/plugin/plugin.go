@@ -96,7 +96,7 @@ func (p *Plugin) Manifest() pluginsdk.Manifest {
 		APIVersion:       pluginsdk.CurrentAPIVersion,
 		ID:               "StrmSync",
 		Name:             "多源 STRM 同步",
-		Version:          "1.1.0",
+		Version:          "1.1.1",
 		Runtime:          pluginsdk.RuntimeBinary,
 		Binary:           "strmsync",
 		StorageNamespace: "StrmSync",

@@ -396,3 +396,48 @@ func TestScanEmitErrorCancelsWithoutDeadlock(t *testing.T) {
 		t.Fatal("emit 报错后扫描未在限时内退出（疑似 goroutine 死锁）")
 	}
 }
+
+func TestScanSubtitlesOnlyWithoutMetadata(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "Movies", "Film.mkv"), 2048, "video")
+	writeFile(t, filepath.Join(root, "Movies", "Film.nfo"), 100, "nfo")
+	writeFile(t, filepath.Join(root, "Movies", "poster.jpg"), 100, "jpg")
+	writeFile(t, filepath.Join(root, "Movies", "Film.zh.srt"), 100, "srt")
+	writeFile(t, filepath.Join(root, "Movies", "Film.sample.srt"), 100, "bad")
+
+	task := &config.TaskConfig{
+		ID:                 "t-sub-only",
+		Name:               "sub-only",
+		Enabled:            true,
+		SourceType:         config.SourceTypeLocal,
+		Src:                root,
+		Dst:                filepath.Join(t.TempDir(), "dst"),
+		Mode:               config.ModeLocal,
+		Extensions:         []string{".mkv"},
+		SyncMetadata:       false,
+		MetadataExtensions: []string{".nfo", ".jpg"},
+		SyncSubtitles:      true,
+		SubtitleExtensions: []string{".srt"},
+		MetadataBlacklist:  []string{"sample"},
+	}
+	p := NewProvider(nil)
+	entries := make(map[string]source.Entry)
+	if _, err := p.Scan(context.Background(), task, func(e source.Entry) error {
+		entries[e.RelPath] = e
+		return nil
+	}); err != nil {
+		t.Fatalf("Scan 失败: %v", err)
+	}
+	if _, ok := entries["Movies/Film.mkv"]; !ok {
+		t.Fatal("缺少视频条目 Movies/Film.mkv")
+	}
+	sub, ok := entries["Movies/Film.zh.srt"]
+	if !ok || !sub.IsMetadata {
+		t.Fatalf("仅开启字幕同步时应产出 Movies/Film.zh.srt: %+v", entries)
+	}
+	for _, unexpected := range []string{"Movies/Film.nfo", "Movies/poster.jpg", "Movies/Film.sample.srt"} {
+		if _, exists := entries[unexpected]; exists {
+			t.Fatalf("不应产出条目 %s", unexpected)
+		}
+	}
+}

@@ -6,6 +6,8 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/Moxi007/StrmSync/internal/config"
 )
 
 func TestCopyBoundedNeverWritesPastLimit(t *testing.T) {
@@ -58,5 +60,41 @@ func TestSanitizeNetErrorStripsSignedURLQueryFragmentAndUserinfo(t *testing.T) {
 		if strings.Contains(upperText, leak) {
 			t.Fatalf("大写协议内联 URL 未脱敏 %q: %s", leak, upperText)
 		}
+	}
+}
+
+func TestEntryFilterSubtitleOnlyAndMetadataOnly(t *testing.T) {
+	subOnly := &config.TaskConfig{
+		Extensions:         []string{".mkv"},
+		SyncMetadata:       false,
+		MetadataExtensions: []string{".nfo", ".jpg"},
+		SyncSubtitles:      true,
+		SubtitleExtensions: []string{".srt", ".ass"},
+		MetadataBlacklist:  []string{"sample"},
+	}
+	f := NewEntryFilter(subOnly)
+	if _, isMeta := f.ClassifyFile("movie.nfo", "Movies/movie.nfo", 100); isMeta {
+		t.Fatal("仅开启字幕同步时不应匹配 .nfo")
+	}
+	if _, isMeta := f.ClassifyFile("movie.zh.srt", "Movies/movie.zh.srt", 100); !isMeta {
+		t.Fatal("仅开启字幕同步时应匹配 .srt")
+	}
+	if _, isMeta := f.ClassifyFile("movie.sample.srt", "Movies/movie.sample.srt", 100); isMeta {
+		t.Fatal("命中共享黑名单的字幕不应匹配")
+	}
+
+	metaOnly := &config.TaskConfig{
+		Extensions:         []string{".mkv"},
+		SyncMetadata:       true,
+		MetadataExtensions: []string{".nfo"},
+		SyncSubtitles:      false,
+		SubtitleExtensions: []string{".srt"},
+	}
+	f2 := NewEntryFilter(metaOnly)
+	if _, isMeta := f2.ClassifyFile("movie.nfo", "Movies/movie.nfo", 100); !isMeta {
+		t.Fatal("仅开启元数据同步时应匹配 .nfo")
+	}
+	if _, isMeta := f2.ClassifyFile("movie.srt", "Movies/movie.srt", 100); isMeta {
+		t.Fatal("仅开启元数据同步时不应匹配 .srt")
 	}
 }

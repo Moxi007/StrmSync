@@ -7,6 +7,9 @@ export const DEFAULT_VIDEO_EXTENSIONS = [
 
 export const DEFAULT_METADATA_EXTENSIONS = [
   '.nfo', '.jpg', '.jpeg', '.png', '.webp',
+]
+
+export const DEFAULT_SUBTITLE_EXTENSIONS = [
   '.srt', '.ass', '.ssa', '.sub', '.idx', '.vtt', '.sup',
 ]
 
@@ -158,10 +161,13 @@ export function gdriveIsExpired(status?: GDriveAuthStatus | null): boolean {
 export function cloneTask(task: TaskConfig): TaskConfig {
   return {
     ...task,
+    sync_subtitles: Boolean(task.sync_subtitles),
     path_mappings: (task.path_mappings || []).map((m) => ({ ...m })),
     extensions: [...(task.extensions || [])],
     exclude_keywords: [...(task.exclude_keywords || [])],
     metadata_extensions: [...(task.metadata_extensions || [])],
+    subtitle_extensions: [...(task.subtitle_extensions || [])],
+    subtitle_mode: task.subtitle_mode === 'symlink' ? 'symlink' : 'copy',
     metadata_blacklist: [...(task.metadata_blacklist || [])],
     gc: { ...task.gc },
   }
@@ -188,6 +194,9 @@ export function newTaskDraft(): TaskConfig {
     sync_metadata: false,
     metadata_extensions: [...DEFAULT_METADATA_EXTENSIONS],
     metadata_mode: 'copy',
+    sync_subtitles: false,
+    subtitle_extensions: [...DEFAULT_SUBTITLE_EXTENSIONS],
+    subtitle_mode: 'copy',
     metadata_overwrite: false,
     metadata_blacklist: [],
     gc: {

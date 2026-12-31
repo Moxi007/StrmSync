@@ -157,7 +157,7 @@ func NewEntryFilter(task *config.TaskConfig) *EntryFilter {
 		VideoExts:    make(map[string]bool),
 		MetaExts:     make(map[string]bool),
 		MinSize:      task.MinFileSizeBytes(),
-		SyncMetadata: task.SyncMetadata,
+		SyncMetadata: task.HasCompanionSync(),
 	}
 	exts := task.Extensions
 	if len(exts) == 0 {
@@ -175,14 +175,11 @@ func NewEntryFilter(task *config.TaskConfig) *EntryFilter {
 			f.VideoExts[ext] = true
 		}
 	}
-	mExts := task.MetadataExtensions
-	if len(mExts) == 0 {
-		mExts = config.DefaultMetadataExtensions
-	}
+	mExts := task.ActiveCompanionExtensions()
 	for _, raw := range mExts {
 		for _, part := range strings.Split(raw, ",") {
 			ext := strings.ToLower(strings.TrimSpace(part))
-			if ext == "" {
+			if ext == "" || ext == ".strm" {
 				continue
 			}
 			if !strings.HasPrefix(ext, ".") {

@@ -28,7 +28,12 @@ type CompiledTaskPlan struct {
 	URLPrefix       string
 	MinBytes        int64
 	VideoExts       map[string]struct{}
+	SyncMeta        bool
 	MetaExts        map[string]struct{}
+	MetaMode        string
+	SyncSub         bool
+	SubExts         map[string]struct{}
+	SubMode         string
 	ExcludeKeywords []string
 	MetaBlacklist   []string
 	PathMappings    []compiledMapping // 已按 len(from) 降序排列，首命中即最长前缀
@@ -51,7 +56,12 @@ func CompileTaskPlan(task *config.TaskConfig) *CompiledTaskPlan {
 		URLPrefix:       strings.TrimRight(strings.TrimSpace(task.URLPrefix), "/"),
 		MinBytes:        task.MinFileSizeBytes(),
 		VideoExts:       buildLowerExtSet(task.Extensions),
-		MetaExts:        buildLowerExtSet(task.MetadataExtensions),
+		SyncMeta:        task.SyncMetadata,
+		MetaExts:        buildLowerExtSet(task.EffectiveMetadataExtensions()),
+		MetaMode:        task.EffectiveMetadataMode(),
+		SyncSub:         task.SyncSubtitles,
+		SubExts:         buildLowerExtSet(task.EffectiveSubtitleExtensions()),
+		SubMode:         task.EffectiveSubtitleMode(),
 		ExcludeKeywords: buildLowerKeywords(task.ExcludeKeywords),
 		MetaBlacklist:   buildLowerKeywords(task.MetadataBlacklist),
 		PathMappings:    compileMappings(task.PathMappings),
@@ -155,28 +165,58 @@ func (p *CompiledTaskPlan) MatchesVideo(entry source.Entry) bool {
 	return true
 }
 
-// MatchesMetadata 检查伴生文件名是否命中白名单且未被黑名单排除。
-func (p *CompiledTaskPlan) MatchesMetadata(filename string) bool {
-	if p == nil || p.Task == nil || !p.Task.SyncMetadata {
-		return false
+// CompanionMode 判定伴生文件是否命中启用中的字幕或元数据白名单（且未被黑名单排除），
+// 并返回应执行的同步方式（copy / symlink）。扩展名重叠时优先按字幕分组规则处理。
+func (p *CompiledTaskPlan) CompanionMode(filename string) (bool, string) {
+	if p == nil || p.Task == nil || (!p.SyncMeta && !p.SyncSub) {
+		return false, ""
 	}
 	base := path.Base(strings.ReplaceAll(filename, `\`, "/"))
 	ext := lowerExtASCII(path.Ext(base))
 	if ext == "" || ext == ".strm" {
-		return false
-	}
-	if _, ok := p.MetaExts[ext]; !ok {
-		return false
+		return false, ""
 	}
 	if len(p.MetaBlacklist) > 0 {
 		lowerBase := strings.ToLower(base)
 		for _, kw := range p.MetaBlacklist {
 			if strings.Contains(lowerBase, kw) {
-				return false
+				return false, ""
 			}
 		}
 	}
-	return true
+	if p.SyncSub {
+		if _, ok := p.SubExts[ext]; ok {
+			return true, p.SubMode
+		}
+	}
+	if p.SyncMeta {
+		if _, ok := p.MetaExts[ext]; ok {
+			return true, p.MetaMode
+		}
+	}
+	return false, ""
+}
+
+// MatchesMetadata 检查伴生文件名是否命中元数据或字幕白名单且未被黑名单排除。
+func (p *CompiledTaskPlan) MatchesMetadata(filename string) bool {
+	ok, _ := p.CompanionMode(filename)
+	return ok
+}
+
+// ResolveCompanionSymlinkTarget 计算伴生软链接应指向的目标路径：
+// 规范化源路径，并在 PathMappings 命中且映射结果仍为合法 POSIX 绝对路径时应用路径映射。
+func (p *CompiledTaskPlan) ResolveCompanionSymlinkTarget(srcPath string) string {
+	norm := strings.TrimSpace(srcPath)
+	if strings.IndexByte(norm, '\\') >= 0 {
+		norm = strings.ReplaceAll(norm, `\`, "/")
+	}
+	if p != nil && len(p.PathMappings) > 0 && norm != "" {
+		mapped := p.ApplyPathMappings(norm)
+		if strings.HasPrefix(mapped, "/") && !strings.ContainsAny(mapped, "\r\n\x00") {
+			return mapped
+		}
+	}
+	return norm
 }
 
 // ComputeStrmPath 使用预清洗的 DstRoot 计算并校验 .strm 目标路径。
