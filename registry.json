@@ -2,12 +2,12 @@
   "schema_version": 1,
   "name": "StrmSync 插件源",
   "description": "多源 STRM 同步 MoviePilot-Neo-Go 插件源",
-  "updated_at": "2026-12-29T17:44:14Z",
+  "updated_at": "2026-12-31T03:15:58Z",
   "plugins": [
     {
       "id": "StrmSync",
       "name": "多源 STRM 同步",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "api_version": 1,
       "runtime": "binary",
       "description": "面向本地挂载盘（rclone / CD2 / OpenList）与 Google Drive（含共享硬盘与 Changes 增量）的高性能 STRM 生成、伴生元数据同步与安全 GC 插件，与 MoviePilot 原生 115 / 移动云盘 STRM 互补共存。",
@@ -33,19 +33,19 @@
       "requires": {},
       "artifacts": {
         "darwin/arm64": {
-          "url": "https://github.com/Moxi007/StrmSync/releases/download/v1.1.0/StrmSync-1.1.0-darwin-arm64.tar.gz",
-          "sha256": "7cf7f5a95376acb75cb9e53cc45de161dfd91d296e1a4c6eedccea8b5acf2065",
-          "size": 5827574
+          "url": "https://github.com/Moxi007/StrmSync/releases/download/v1.1.1/StrmSync-1.1.1-darwin-arm64.tar.gz",
+          "sha256": "f4e0d2dc74b3dbdf31e41934c9b12121a08799c01c5aae923835f46e32b57b4f",
+          "size": 5836738
         },
         "linux/amd64": {
-          "url": "https://github.com/Moxi007/StrmSync/releases/download/v1.1.0/StrmSync-1.1.0-linux-amd64.tar.gz",
-          "sha256": "7b96b648b4b5751b77e3cc43fc7f75e12077be498fa8a59ab72d6f361218e1aa",
-          "size": 6255789
+          "url": "https://github.com/Moxi007/StrmSync/releases/download/v1.1.1/StrmSync-1.1.1-linux-amd64.tar.gz",
+          "sha256": "2ca1cba42aeac45d069eecd93794a80a8705ee690b50301541d3182fbff161fd",
+          "size": 6265614
         },
         "linux/arm64": {
-          "url": "https://github.com/Moxi007/StrmSync/releases/download/v1.1.0/StrmSync-1.1.0-linux-arm64.tar.gz",
-          "sha256": "99448b9d0a220402349dd581b6a1af81ec295b1f18992c4b18d24e1ddc3fa154",
-          "size": 5707661
+          "url": "https://github.com/Moxi007/StrmSync/releases/download/v1.1.1/StrmSync-1.1.1-linux-arm64.tar.gz",
+          "sha256": "fc6bdcfc2106d45f73053ebe54363f81b2631672064df909c36d863c7b077a04",
+          "size": 5717959
         }
       }
     }
